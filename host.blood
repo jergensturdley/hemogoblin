@@ -32,7 +32,7 @@ fn branch_of(s: Session) -> str needs { Hub, std.sys.Fs, std.sys.Process, std.sy
 }
 
 fn tell_status(s: Session) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    Hub.emit(.Status { locked: s.locked(), model: s.model.clone(), endpoint: s.ep.name.clone(), workdir: s.site.workdir.clone(), branch: clean(branch_of(s)), sandboxed: s.site.sandboxed, net: s.site.net, context: s.context_limit })
+    Hub.emit(.Status { locked: s.locked(), model: s.model.clone(), endpoint: s.ep.name.clone(), workdir: s.site.workdir.clone(), branch: clean(branch_of(s)), sandboxed: s.site.sandboxed, net: s.site.net, context: s.shown_context() })
 }
 
 fn note(level: Level, text: str) needs { Hub } { Hub.emit(.Note { level, text: text.clone() }) }
@@ -123,7 +123,7 @@ fn sign_in(mut s: Session, provider: str, url: str, key: str, watch: std.sync.Ch
     let _ = watch.send(s.watched())
 }
 
-fn use_model(mut s: Session, provider: str, name: str, save: bool) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn use_model(mut s: Session, provider: str, name: str, save: bool) needs { Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !provider.is_empty() && provider != s.ep.name {
         let .Some(e) = s.endpoint(provider) else { note(.Bad, "$provider is not connected · /login"); return }
         s.ep = e
@@ -131,11 +131,14 @@ fn use_model(mut s: Session, provider: str, name: str, save: bool) needs { Hub, 
     }
     s.model = name.clone()
     tell_status(s)
+    s.learn_window()
+    tell_status(s)
+    let size = if s.limit() > 0 { " · ${fmt_tokens(s.limit())} context" } else { "" }
     // The first model anyone picks becomes the default, so the next start needs no questions.
-    if !save && !load_settings(s.site.home).model.is_empty() { note(.Good, "using $name · ${s.ep.name}"); return }
+    if !save && !load_settings(s.site.home).model.is_empty() { note(.Good, "using $name · ${s.ep.name}$size"); return }
     let by_url = s.extra is .Some(e) && e.name == s.ep.name && find_credential(s.vault, s.ep.name) is .None
     let ok = save_settings(s.site.home, Settings { provider: if by_url { "" } else { s.ep.name.clone() }, url: if by_url { s.ep.url.clone() } else { "" }, model: name.clone() })
-    note(if ok { .Good } else { .Bad }, if ok { "using $name · ${s.ep.name}, now the default" } else { "could not save the default" })
+    note(if ok { .Good } else { .Bad }, if ok { "using $name · ${s.ep.name}$size, now the default" } else { "could not save the default" })
 }
 
 /// Does one job; false ends the worker.
@@ -226,6 +229,8 @@ fn worker(move s: Session, jobs: std.sync.Channel<Job>, watch: std.sync.Channel<
     tell_status(s)
     if !s.site.sandboxed { note(.Warn, "no sandbox: every command that is not read-only will ask you first") }
     let _ = watch.send(s.watched())
+    s.learn_window()
+    tell_status(s)
     Hub.emit(.Idle)
     while (try jobs.recv()).ok() is .Some(j) {
         if !do_job(mut s, j, watch) { return }

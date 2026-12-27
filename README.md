@@ -60,7 +60,8 @@ Model lists refresh by themselves: local servers every 20 seconds, hosted ones e
 | `--net` | let sandboxed commands use the network |
 | `--no-sandbox` | no sandbox; every command that is not read-only then asks first |
 | `--no-motion` | no animation (`NO_COLOR` does this too) |
-| `--context`, `--max-steps`, `--no-report`, `--keep-reports` | limits and reports |
+| `--context` | cap on prompt tokens; by default the model's own limit is used |
+| `--max-steps`, `--no-report`, `--keep-reports` | limits and reports |
 
 ## What it does
 
@@ -70,6 +71,7 @@ Model lists refresh by themselves: local servers every 20 seconds, hosted ones e
 - **`/replay`:** plays a recorded run back. Nothing is executed.
 - **`/team <task>`:** architect, implementer, security auditor, test strategist, reviewer. Only the implementer can change files.
 - **Recovery:** retries with backoff, a circuit breaker after three hard failures, and compaction from recorded facts when the context fills up.
+- **Context:** the limit comes from the provider: its model list, or for Ollama, LM Studio and llama.cpp the size the model is loaded with. Where nothing is advertised, as with OpenAI, 120k is assumed, and a refusal for length sets the real limit and the turn continues. With a very large window a long conversation is sent whole each step, which costs more; `--context` caps it.
 
 Type `/` for all commands, or `/help` for keys.
 
@@ -99,7 +101,7 @@ The side panel is live data. The heartbeat speeds up with tokens per second and 
 | File | Contents |
 |---|---|
 | `types.blood` | shared types and the `Hub` and `Llm` services |
-| `llm.blood` | requests and streaming through curl |
+| `llm.blood`, `window.blood` | requests and streaming through curl; how much a model holds |
 | `auth.blood`, `signin.blood` | providers and saved keys; the sign-in screens and model list |
 | `agent.blood`, `team.blood` | the loop, and the team pipeline |
 | `tools.blood`, `proc.blood`, `risk.blood` | tools, sandboxed processes, risk rules |

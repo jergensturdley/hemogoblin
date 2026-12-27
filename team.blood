@@ -73,12 +73,13 @@ fn Session.role(mut s: Session, name: str, prompt: str, input: str, read_only: b
 
 fn Session.skip(mut s: Session, name: str) needs { Hub, std.sys.Clock } { s.tell(.Lane { role: name.clone(), status: .Skipped, tokens: 0 }) }
 
-fn all_diffs(d: Digest) -> str {
+/// At most a third of `budget` tokens.
+fn all_diffs(d: Digest, budget: u64) -> str {
     let out = ""
     for c in net_changes(d.changes) {
         out.push("--- ${c.path} (+${c.added} -${c.removed})\n${render_diff(diff_lines(c.before ?? "", c.after), 3, 300)}\n")
     }
-    if out.is_empty() { "(no file changes)" } else { clip(out, 30_000) }
+    if out.is_empty() { "(no file changes)" } else { clip(out, std.num.min(budget, 30_000)) }
 }
 
 pub fn Session.run_team(mut s: Session, task: str, mut d: Digest) -> str needs { Llm, Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { LlmError, Stopped } {
@@ -100,7 +101,7 @@ pub fn Session.run_team(mut s: Session, task: str, mut d: Digest) -> str needs {
     }
     let report = s.role("implementer", IMPLEMENTER, brief, false, mut d)?
     if audit {
-        let a = reply_json(s.role("security", AUDITOR, "$brief\n\nDiff:\n${all_diffs(d)}", true, mut d)?)
+        let a = reply_json(s.role("security", AUDITOR, "$brief\n\nDiff:\n${all_diffs(d, s.budget())}", true, mut d)?)
         let c = json_text(a, "clearance")
         if c != "approved" && c != "conditional" {
             return s.escalate("The security audit rejected the change: ${json_text(a, "justification")}\nThe files are still changed; /rewind undoes them.")
@@ -108,11 +109,11 @@ pub fn Session.run_team(mut s: Session, task: str, mut d: Digest) -> str needs {
     } else { s.skip("security") }
     let tests = ""
     if json_bool(plan, "requiresTestStrategy") || needs_tests(task) {
-        tests = s.role("tests", STRATEGIST, "$brief\n\nDiff:\n${all_diffs(d)}\n\nImplementer report:\n$report", true, mut d)?
+        tests = s.role("tests", STRATEGIST, "$brief\n\nDiff:\n${all_diffs(d, s.budget())}\n\nImplementer report:\n$report", true, mut d)?
     } else { s.skip("tests") }
     let revision: u64 = 0
     loop {
-        let review_text = s.role("reviewer", REVIEWER, "$brief\n\nDiff:\n${all_diffs(d)}\n\nImplementer report:\n$report\n\nTest strategy:\n$tests", true, mut d)?
+        let review_text = s.role("reviewer", REVIEWER, "$brief\n\nDiff:\n${all_diffs(d, s.budget())}\n\nImplementer report:\n$report\n\nTest strategy:\n$tests", true, mut d)?
         let review = reply_json(review_text)
         if json_text(review, "decision") == "approved" { return "$report\n\nReview: ${json_text(review, "verdict")}" }
         if revision >= MAX_REVISIONS {
@@ -120,7 +121,7 @@ pub fn Session.run_team(mut s: Session, task: str, mut d: Digest) -> str needs {
         }
         revision += 1
         s.tell(.Note { level: .Warn, text: "review asked for changes · revision $revision of $MAX_REVISIONS" })
-        report = s.role("implementer", IMPLEMENTER, "$brief\n\nYour earlier work was reviewed. Fix these points:\n$review_text\n\nCurrent diff:\n${all_diffs(d)}", false, mut d)?
+        report = s.role("implementer", IMPLEMENTER, "$brief\n\nYour earlier work was reviewed. Fix these points:\n$review_text\n\nCurrent diff:\n${all_diffs(d, s.budget())}", false, mut d)?
     }
 }
 

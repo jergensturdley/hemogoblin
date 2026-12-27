@@ -105,7 +105,8 @@ priv fn curl_config(ep: Endpoint, path: str, body: str) -> str fails { LlmError 
     let c = ""
     push_curl(mut c, "url", "${ep.url}$path")
     push_curl(mut c, "header", "Content-Type: application/json")
-    if !ep.key.is_empty() { push_curl(mut c, "header", "Authorization: Bearer ${ep.key}") }
+    // Gemini's own API reads a bearer token as a login and refuses the key.
+    if ep.url == GOOGLE { push_curl(mut c, "header", "x-goog-api-key: ${ep.key}") } else if !ep.key.is_empty() { push_curl(mut c, "header", "Authorization: Bearer ${ep.key}") }
     // Anthropic takes the usual header for chat, but its model list wants its own.
     if !ep.key.is_empty() && body.is_empty() && ep.url.starts_with("https://api.anthropic.com/") {
         push_curl(mut c, "header", "x-api-key: ${ep.key}")
@@ -186,6 +187,7 @@ fn Sse.tool_delta(mut s: Sse, c: std.json.Value) {
 
 /// Retry only what a second try can fix.
 pub fn classify(status: u64, message: str) -> ErrorClass {
+    if is_overflow(status, message) { return .Agent }
     if status == 408 || status == 409 || status == 425 || status == 429 || status >= 500 { return .Recoverable }
     if status == 401 || status == 403 || status == 404 { return .Environment }
     if status >= 400 { return .Agent }

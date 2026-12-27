@@ -41,7 +41,14 @@ pub struct Session {
     pub ask_at: Risk = .High
     pub max_steps: u64 = 100
     pub max_rounds: u64 = 20
-    pub context_limit: u64 = 120_000
+    /// The user's own cap on prompt tokens; 0 follows the model.
+    pub context_limit: u64 = 0
+    /// What the provider says the model holds, and for which model it said so. 0 is unknown.
+    pub window: u64 = 0
+    pub window_of: str = ""
+    pub window_asked: bool = false
+    /// The limit learned from a refused request.
+    pub ceiling: u64 = 0
     pub report: bool = true
     pub keep_reports: bool = false
     pub run_id: str = ""
@@ -225,18 +232,28 @@ fn ask_tool(args: std.json.Value) -> ToolResult needs { Hub } {
 
 /// The conversation so far as facts the harness saw, for when it no longer fits or a round ends.
 fn continuation(s: Session, task: str, messages: Vec<Message>, d: Digest) -> str needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let p = "$task\n\n[Earlier work on this task was compacted. What the harness recorded:]"
+    // A third of the budget for the facts, a third for the latest messages.
+    let room = s.budget()
+    let p = ""
     for t in s.turns { p.push("\nearlier turn: ${clip(t.goal, 200)} (${t.status})") }
     for c in d.changes { p.push("\nfile ${c.path} +${c.added} -${c.removed}") }
     for c in d.commands { p.push("\nran ${if c.ok { "ok" } else { "FAILED" }}: ${clip(c.command, 200)}") }
     if git_dirty(s.site) is .Some(_) {
         p.push("\n\ngit status:\n${git(s.site, ["status", "--short"]).output}\n${git(s.site, ["diff", "--stat"]).output}")
     }
+    p = "$task\n\n[Earlier work on this task was compacted. What the harness recorded:]${clip(p, std.num.max(room, 1000))}"
     let from = if messages.len() > 10 { messages.len() - 10 } else { 1 }
+    let each = std.num.clamp(room / 10, 200, 1500)
     p.push("\n\nLatest messages:")
-    for i in from..messages.len() { p.push("\n[${messages[i].role}] ${clip(messages[i].content, 1500)}") }
+    for i in from..messages.len() { p.push("\n[${messages[i].role}] ${clip(messages[i].content, each)}") }
     p.push("\n\nContinue from here. Do not repeat finished work.")
     p
+}
+
+fn Session.compact(mut s: Session, mut messages: Vec<Message>, task: str, d: Digest) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let packet = continuation(s, task, messages, d)
+    messages.truncate(1)
+    messages.push(Message { role: "user", content: packet })
 }
 
 /// Runs one conversation until the model stops calling tools, and returns its last words.
@@ -244,7 +261,11 @@ pub fn Session.converse(mut s: Session, mut messages: Vec<Message>, mut d: Diges
     let tools = tool_schemas(s.site, read_only)
     let step: u64 = 0
     let round: u64 = 0
-    let last_prompt: u64 = 0
+    // The server's own count, and how many messages it covered. 0 means only estimates are left.
+    let counted: u64 = 0
+    let covered: u64 = 0
+    let refusals: u64 = 0
+    let full = false
     loop {
         if Hub.cancelled() { fail Stopped {} }
         if step >= s.max_steps {
@@ -252,30 +273,54 @@ pub fn Session.converse(mut s: Session, mut messages: Vec<Message>, mut d: Diges
             round += 1
             step = 0
             s.tell(.Note { level: .Info, text: "step limit reached · continuing, round $round of ${s.max_rounds}" })
-            last_prompt = s.context_limit + 1
+            full = true
         }
-        if last_prompt > s.context_limit {
-            let packet = continuation(s, task, messages, d)
-            messages.truncate(1)
-            messages.push(Message { role: "user", content: packet })
+        let sent = if counted > 0 { counted + rough_tokens(message_bytes(messages, covered)) } else { rough_tokens(message_bytes(messages, 0) + tools.len()) }
+        // With one message there is nothing to give up.
+        if full || (sent > s.budget() && messages.len() > 2) {
+            s.compact(mut messages, task, d)
             s.tell(.Note { level: .Info, text: "context compacted" })
-            last_prompt = 0
+            full = false
+            counted = 0
+            sent = rough_tokens(message_bytes(messages, 0) + tools.len())
         }
         step += 1
         d.steps += 1
         s.tell(.Step { current: step, max: s.max_steps })
-        let r = s.complete(messages, tools)?
-        last_prompt = r.usage.prompt
+        let r = try { s.complete(messages, tools)? } catch {
+            Stopped {} => fail Stopped {},
+            LlmError { class, status, message } => {
+                if !is_overflow(status, message) || refusals >= 3 { fail LlmError { class, status, message } }
+                refusals += 1
+                s.lower_ceiling(message, sent)
+                s.compact(mut messages, task, d)
+                counted = 0
+                s.tell(.Note { level: .Warn, text: "too long for ${s.model} · compacted to fit ${fmt_tokens(s.limit())} tokens and trying again" })
+                tell_status(s)
+                continue
+            }
+        }
+        refusals = 0
+        counted = r.usage.prompt
+        covered = messages.len()
+        if d.steps == 1 && on_lan(s.ep.url) {
+            // A local model is only sure to be loaded, and its size known, once it has answered.
+            let before = s.limit()
+            s.learn_window()
+            if s.limit() != before { tell_status(s) }
+        }
         d.usage.prompt += r.usage.prompt
         d.usage.completion += r.usage.completion
         s.tell(.Tokens(r.usage))
         if !r.text.is_empty() { s.record(.Text(r.text.clone())) }
         messages.push(Message { role: "assistant", content: r.text.clone(), calls: r.calls.clone() })
         if r.calls.len() == 0 { return r.text.clone() }
+        // One result may take a quarter of the budget, and all of them together half.
+        let room = std.num.max(std.num.min(s.budget() * 3 / 4, s.budget() * 3 / 2 / r.calls.len()), 1500)
         for call in r.calls {
             // Every call needs an answer or the next request is malformed.
             let out = if Hub.cancelled() { failed("the user stopped the turn") } else { s.one_call(call, read_only, mut d) }
-            messages.push(Message { role: "tool", content: "[untrusted:${call.name}]\n${out.output}\n[/untrusted]", call_id: call.id.clone() })
+            messages.push(Message { role: "tool", content: "[untrusted:${call.name}]\n${squeeze(out.output, room)}\n[/untrusted]", call_id: call.id.clone() })
         }
         s.flush_log()
     }
@@ -332,6 +377,9 @@ pub fn Session.turn(mut s: Session, task: str, team: bool) needs { Llm, Hub, std
     let first = s.trace.len()
     let d = Digest { goal: task.clone() }
     s.tell(.TurnStart { task: task.clone(), team })
+    let knew = s.limit()
+    s.learn_window()
+    if s.limit() != knew { tell_status(s) }
     let asked = if s.notice.is_empty() { task.clone() } else { "[${std.mem.replace(mut s.notice, "")}]\n\n$task" }
     if s.messages.len() == 0 { s.messages.push(Message { role: "system", content: "" }) }
     s.messages[0].content = system_prompt(s)
@@ -447,6 +495,56 @@ test "a full context is replaced by what the harness recorded" {
         s.turn("EDIT it", false)
         assert s.messages.len() == 3 && s.messages[2].content == "resumed"
         assert s.messages[1].content.starts_with("EDIT it") && s.messages[1].content.contains("file a.txt +1 -0")
+    }
+}
+
+/// A provider with a limit it does not advertise: refuses long requests and names the limit.
+priv layer Llm.Narrow(limit: u64, names_it: bool, listed: str): Llm {
+    fn complete(_ep: Endpoint, body: str) -> Reply fails { LlmError, Stopped } {
+        let weight = body.len() / 4
+        if weight > limit {
+            fail LlmError { class: .Agent, status: 400, message: if names_it { "This model's maximum context length is $limit tokens. However, your messages resulted in $weight tokens." } else { "Please reduce the length of the messages." } }
+        }
+        let usage = Usage { prompt: weight, completion: 5 }
+        if body.contains("BIG") && !body.contains("was compacted") && body.split("\"role\":\"tool\"").len() < 9 {
+            return Reply { calls: [ToolCall { id: "1", name: "read_file", args: "{\"path\":\"big.txt\"}" }], usage }
+        }
+        Reply { text: "all done", usage, finish: "stop" }
+    }
+    fn get(_ep: Endpoint, path: str) -> str fails { LlmError } { if path == "/models" { listed.clone() } else { "" } }
+}
+
+priv fn hosted_session() -> Session {
+    let s = test_session()
+    s.ep = Endpoint { name: "t", url: "https://api.test/v1", key: "k" }
+    s
+}
+
+test "a refusal for length teaches the limit and the turn goes on" {
+    for names_it in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, Llm.Narrow(20_000, names_it, "{}"), Hub.Silent } {
+            std.sys.Fs.make_dir_all("/w")?
+            std.sys.write_text("/w/big.txt", "some words\n".repeat(3000))?
+            let s = hosted_session()
+            s.turn("BIG job", false)
+            assert s.turns[0].status == "done" && s.breaker_fails == 0
+            assert s.limit() > 0 && (!names_it || s.limit() == 20_000)
+            assert s.messages[1].content.starts_with("BIG job")
+        }
+    }
+}
+
+test "an advertised limit is never reached" {
+    // This one would refuse without naming a number, so a pass means it was never asked for too much.
+    for size in [8000u64, 20_000, 64_000] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, Llm.Narrow(size, false, "{\"data\":[{\"id\":\"m\",\"context_length\":$size}]}"), Hub.Silent } {
+            std.sys.Fs.make_dir_all("/w")?
+            std.sys.write_text("/w/big.txt", "some words\n".repeat(3000))?
+            let s = hosted_session()
+            for _ in 0..4u64 { s.turn("BIG job ${"with a long description ".repeat(100)}", false) }
+            for t in s.turns { assert t.status == "done" }
+            assert s.window == size && s.ceiling == 0
+        }
     }
 }
 

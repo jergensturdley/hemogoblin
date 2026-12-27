@@ -20,7 +20,7 @@ pub struct Options {
     ask_at: str,
     @cli.Command(help: "Steps before the conversation is compacted and continued", default: "100")
     max_steps: u64,
-    @cli.Command(help: "Prompt tokens before the conversation is compacted", default: "120000")
+    @cli.Command(help: "Prompt tokens before the conversation is compacted; 0 follows the model", default: "0")
     context: u64,
     @cli.Command(help: "Seconds between checks for new local models, 15 times that for hosted ones; 0 never", default: "20")
     poll: u64,
@@ -104,7 +104,7 @@ pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.
         env_keys: env_credentials(),
         ask_at: parse_risk(o.ask_at)?,
         max_steps: std.num.max(o.max_steps, 1),
-        context_limit: std.num.max(o.context, 4000),
+        context_limit: if o.context == 0 { 0 } else { std.num.max(o.context, 4000) },
         report: !o.no_report,
         keep_reports: o.keep_reports,
     }
@@ -165,6 +165,10 @@ pub fn doctor(s: Session) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.C
     line.push("sandbox   ${if s.site.sandboxed { "on" } else { "OFF: every command that is not read-only needs approval" }}\n")
     line.push("using     ${if s.ep.name.is_empty() { "no provider yet: run hemo and use /login" } else { "${s.ep.name} · ${if s.model.is_empty() { "no model chosen" } else { s.model.clone() }}" }}\n")
     if s.ep.name.is_empty() { ok = false }
+    if !s.ep.name.is_empty() && !s.model.is_empty() {
+        let n = ask_window(s.ep, s.model) ?? 0
+        line.push("context   ${if n > 0 { "${fmt_tokens(n)} tokens, as ${s.ep.name} says" } else { "not advertised: ${fmt_tokens(GUESS)} assumed until the provider names a limit" }}${if s.context_limit > 0 { " · capped at ${fmt_tokens(s.context_limit)}" } else { "" }}\n")
+    }
     for e in s.watched() {
         let label = "${e.name}${" ".repeat(12u64.saturating_sub(e.name.len()))}"
         match try fetch_models(e) {

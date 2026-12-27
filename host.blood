@@ -1,0 +1,317 @@
+/// Runs the interface: the terminal loop on this thread, the agent on another, channels between.
+namespace hemo
+
+fn post(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move e: Event) needs { terminal.TermWakeSys } {
+    let _ = inbox.send(.Ev(e))
+    let _ = waker.wake()
+}
+
+fn is_set(a: Shared<std.sync.Atomic<bool>>) -> bool { a.with { f => f.load(.Acquire) } }
+fn set_flag(a: Shared<std.sync.Atomic<bool>>, on: bool) { a.with { f => f.store(on, .Release) } }
+
+/// Sends events to the interface and waits there for answers.
+layer Hub.Screen(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, answers: std.sync.Channel<Answer>, stop: Shared<std.sync.Atomic<bool>>): Hub needs { terminal.TermWakeSys } {
+    fn emit(move e: Event) {
+        post(inbox, waker, move e)
+    }
+    fn ask(question: str, options: Vec<str>, free: bool) -> Option<str> {
+        post(inbox, waker, .Ask { question: question.clone(), options: options.clone(), free })
+        match try answers.recv() { .Ok(.Text(t)) => t.clone(), _ => .None }
+    }
+    fn approve(name: str, detail: str, risk: Risk) -> Verdict {
+        post(inbox, waker, .Approve { name: name.clone(), detail: detail.clone(), risk })
+        match try answers.recv() { .Ok(.Ruling(v)) => v, _ => .Deny }
+    }
+    fn cancelled() -> bool { is_set(stop) }
+}
+
+fn branch_of(s: Session) -> str needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !(std.sys.Fs.exists("${s.site.workdir}/.git") ?? false) { return "" }
+    let r = git(s.site, ["branch", "--show-current"])
+    if r.ok() { clip(r.output.trim(), 30) } else { "" }
+}
+
+fn tell_status(s: Session) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    Hub.emit(.Status { locked: s.locked(), model: s.model.clone(), endpoint: s.ep.name.clone(), workdir: s.site.workdir.clone(), branch: clean(branch_of(s)), sandboxed: s.site.sandboxed, net: s.site.net, context: s.context_limit })
+}
+
+fn note(level: Level, text: str) needs { Hub } { Hub.emit(.Note { level, text: text.clone() }) }
+
+/// Plays a recorded run back at `speed`, with long gaps cut short. Nothing is executed.
+fn replay(path: str, speed: u64) needs { Hub, std.sys.Fs, std.sys.Clock } {
+    let trace = read_log(path)
+    Hub.emit(.Replay(true))
+    let last: u64 = if trace.len() > 0 { trace[0].ms } else { 0 }
+    for s in trace {
+        let gap = std.num.min(s.ms.saturating_sub(last) / speed, 400)
+        last = s.ms
+        if (try pause(gap)) is .Err(_) { break }
+        // Old questions must not open dialogs.
+        if s.ev is .Ask { .. } | .Approve { .. } | .Idle | .Status { .. } { continue }
+        Hub.emit(s.ev.clone())
+    }
+    Hub.emit(.Replay(false))
+}
+
+/// Watches every provider's models from its own thread. `watch` brings a new list of endpoints,
+/// which are checked at once; otherwise local servers are checked every `local_ms` and hosted ones
+/// 15 times less often. Zero checks only when told to.
+fn poller(watch: std.sync.Channel<Vec<Endpoint>>, local_ms: u64) needs { Hub, Llm, std.sys.Clock } {
+    let eps: Vec<Endpoint> = []
+    let rounds: u64 = 0
+    let warned: Vec<str> = []
+    let wait = if local_ms == 0 { 86_400_000 } else { std.num.max(local_ms, 1000) }
+    loop {
+        let everything = false
+        match watch.recv_timeout(wait * 1_000_000) {
+            .Ok(list) => { eps = list.clone(); everything = true; rounds = 0 }
+            .Err(.Timeout) => rounds += 1,
+            .Err(_) => return,
+        }
+        if rounds % 15 == 0 { everything = true }
+        for e in eps {
+            if Hub.cancelled() { return }
+            let local = is_loopback(e.url)
+            if !local && !everything { continue }
+            match try fetch_models(e) {
+                .Ok(names) => Hub.emit(.Catalog { provider: e.name.clone(), names: names.clone() }),
+                // A local server that is gone has no models. A hosted one that fails is having a bad
+                // moment, which is not worth reporting as every model vanishing.
+                .Err(why) => if Hub.cancelled() { return } else if local {
+                    Hub.emit(.Catalog { provider: e.name.clone(), names: [] })
+                } else {
+                    // A refused key will not fix itself, so it is worth saying, once.
+                    let said = refused(e, why)
+                    let mark = "${e.name} ${e.key}"
+                    if said.bad_key && !contains_str(warned, mark) {
+                        warned.push(mark)
+                        note(.Warn, "${url_place(e.url)} refused its key · /login ${e.name} replaces it")
+                    }
+                },
+            }
+        }
+        Hub.emit(.Polled)
+    }
+}
+
+fn sign_in(mut s: Session, provider: str, url: str, key: str, watch: std.sync.Channel<Vec<Endpoint>>) needs { Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let r = match find_provider(provider) {
+        .Some(p) => try_provider(p, key),
+        .None => {
+            let at = url.clone()
+            if at.is_empty() { if find_credential(s.vault, provider) is .Some(c) { at = c.url.clone() } }
+            try_custom(at, key)
+        }
+    }
+    if !r.error.is_empty() {
+        let local = is_loopback(r.ep.url) && find_provider(provider) is .Some(_)
+        Hub.emit(.SignInFailed { error: if local { "$provider is not running at ${url_place(r.ep.url)}: start its server and its models appear by themselves" } else { r.error.clone() }, bad_key: r.bad_key })
+        return
+    }
+    let why = s.accept(r)
+    if !why.is_empty() {
+        Hub.emit(.SignInFailed { error: why, bad_key: true })
+        return
+    }
+    tell_status(s)
+    Hub.emit(.SignedIn { provider: r.ep.name.clone(), names: r.models.clone(), note: r.warning.clone() })
+    let _ = watch.send(s.watched())
+}
+
+fn use_model(mut s: Session, provider: str, name: str, save: bool) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !provider.is_empty() && provider != s.ep.name {
+        let .Some(e) = s.endpoint(provider) else { note(.Bad, "$provider is not connected · /login"); return }
+        s.ep = e
+        s.plain_stream = false
+    }
+    s.model = name.clone()
+    tell_status(s)
+    // The first model anyone picks becomes the default, so the next start needs no questions.
+    if !save && !load_settings(s.site.home).model.is_empty() { note(.Good, "using $name · ${s.ep.name}"); return }
+    let by_url = s.extra is .Some(e) && e.name == s.ep.name && find_credential(s.vault, s.ep.name) is .None
+    let ok = save_settings(s.site.home, Settings { provider: if by_url { "" } else { s.ep.name.clone() }, url: if by_url { s.ep.url.clone() } else { "" }, model: name.clone() })
+    note(if ok { .Good } else { .Bad }, if ok { "using $name · ${s.ep.name}, now the default" } else { "could not save the default" })
+}
+
+/// Does one job; false ends the worker.
+fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -> bool needs { Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match j {
+        .Turn { task, team } => { s.turn(task, team); tell_status(s) }
+        .Refresh => { let _ = watch.send(s.watched()) }
+        .Model { provider, name, save } => use_model(mut s, provider, name, save),
+        .Providers(forget) => Hub.emit(.Providers { rows: s.provider_rows(), forget }),
+        .SignIn { provider, url, key } => sign_in(mut s, provider, url, key, watch),
+        .SignOut(provider) => {
+            let why = s.forget(provider)
+            if why.is_empty() {
+                Hub.emit(.SignedOut(provider.clone()))
+                note(.Good, if s.endpoint(provider) is .Some(_) { "forgot the saved key; $provider still has one in the environment" } else { "forgot the key for $provider" })
+                tell_status(s)
+                let _ = watch.send(s.watched())
+            } else { note(.Bad, why) }
+        }
+        .Open(url) => {
+            if !run_program("/usr/bin/open", [url.clone()], s.site.workdir, s.site.env, 5000).ok() { note(.Info, url) }
+        }
+        .Dir(path) => {
+            let want = if path.starts_with("~/") { "${s.site.user_home}${path[1..path.len()]}" } else if path.starts_with("/") { path.clone() } else { std.path.join(s.site.workdir, path) }
+            let real = std.sys.Fs.resolve(want) ?? ""
+            let is_dir = !real.is_empty() && (try std.sys.Fs.list(real)) is .Ok(_)
+            if !is_dir { note(.Bad, "no such folder: $path") } else {
+                s.site.workdir = real.clone()
+                s.site.codegraph = std.sys.Fs.exists("$real/.codegraph") ?? false
+                if s.site.sandboxed { s.site.sandboxed = sandbox_works(sandbox_profile(real, s.site.user_home, s.site.home, s.site.net)) }
+                // Recorded changes belong to the old folder.
+                for t in mut s.turns { t.changes = [] }
+                s.allowed = []
+                s.skills = find_skills(s.site)
+                s.notice = "The project folder is now $real."
+                tell_status(s)
+                note(.Good, "working in $real")
+            }
+        }
+        .Rewind(turn) => {
+            let r = rewind(s.site.workdir, mut s.turns, turn)
+            s.notice = "The user rewound files to before turn ${turn + 1}; read files again before editing."
+            note(.Good, "${r.restored} changes undone, back to before turn ${turn + 1}")
+            for k in r.skipped { note(.Warn, "kept $k") }
+        }
+        .Runs => {
+            let runs = list_runs(s.site.home)
+            let paths: Vec<str> = []
+            let titles: Vec<str> = []
+            for r in runs { paths.push(r.path.clone()); titles.push(clean(r.title)) }
+            Hub.emit(.Runs { paths, titles })
+        }
+        .Replay { path, speed } => replay(path, speed),
+        .Net(on) => {
+            s.site.net = on
+            s.notice = "Sandboxed commands ${if on { "can" } else { "cannot" }} use the network now."
+            tell_status(s)
+            note(if on { .Warn } else { .Good }, if on { "network on: sandboxed commands can reach the internet" } else { "network off" })
+        }
+        .Skills => {
+            s.skills = find_skills(s.site)
+            let text = if s.skills.len() == 0 { "no skills · put one in ${s.site.home}/skills/<name>/SKILL.md" } else { "${s.skills.len()} skills" }
+            for k in s.skills { text.push("\n${k.name}  ${clip(k.about, 90)}") }
+            note(.Info, text)
+        }
+        .Report => {
+            let path = "${s.site.home}/last-run.html"
+            if s.keep_reports { path = "${s.site.home}/reports/${s.run_id}.html" }
+            if !(std.sys.Fs.exists(path) ?? false) { note(.Info, "no report yet") } else {
+                let r = run_program("/usr/bin/open", [path.clone()], s.site.workdir, s.site.env, 5000)
+                note(if r.ok() { .Good } else { .Info }, "file://$path")
+            }
+        }
+        .Fresh => {
+            s.messages = []
+            s.turns = []
+            s.allowed = []
+            s.run_id = ""
+            s.trace = []
+            s.logged = 0
+        }
+        .Quit => return false,
+    }
+    true
+}
+
+fn worker(move s: Session, jobs: std.sync.Channel<Job>, watch: std.sync.Channel<Vec<Endpoint>>) needs { Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    tell_status(s)
+    if !s.site.sandboxed { note(.Warn, "no sandbox: every command that is not read-only will ask you first") }
+    let _ = watch.send(s.watched())
+    Hub.emit(.Idle)
+    while (try jobs.recv()).ok() is .Some(j) {
+        if !do_job(mut s, j, watch) { return }
+        Hub.emit(.Idle)
+    }
+}
+
+/// Hands over what the last event asked for.
+fn deliver(mut u: Ui, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stop: Shared<std.sync.Atomic<bool>>) -> tui.Action {
+    if u.stop || u.quit { set_flag(stop, true) }
+    for a in std.mem.replace(mut u.answers, []) { let _ = answers.try_send(a.clone()) }
+    for j in std.mem.replace(mut u.jobs, []) {
+        if !(j is .Quit) && !u.quit { set_flag(stop, false) }
+        let _ = jobs.try_send(j.clone())
+    }
+    if !u.running { u.stop = false }
+    if u.quit { .Quit } else { .Redraw }
+}
+
+fn on_message(mut u: Ui, move m: Msg) {
+    match m {
+        .Ev(e) => u.event(e.clone()),
+        .Toggle(at) => u.toggle(at),
+        .Choose(at) => u.choose(at),
+        .Command(at) => u.choose_command(at, false),
+    }
+}
+
+fn on_input(mut u: Ui, ev: terminal.Event, bytes: [u8]) {
+    match ev {
+        .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { u.key(code, mods) },
+        .Mouse { kind, .. } => if kind == terminal.MOUSE_SCROLL_UP { u.wheel(true) } else if kind == terminal.MOUSE_SCROLL_DOWN { u.wheel(false) },
+        .Paste(span) => {
+            let from = span.off.to_u64()
+            let text = lossy(bytes[from..(from + span.len.to_u64())])
+            // Trailing newlines come along with copied keys; anything else odd is caught on Enter.
+            if u.modal is .Prompt { .. } { if !u.busy { u.field.push(text.trim()) } } else if u.modal is .Picker { .. } { u.filter.push(clean(text).replace("\n", " ")) } else if u.modal is .None | .Ask { .. } { let _ = u.input.paste(clean(text)) }
+        }
+        _ => {}
+    }
+}
+
+pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { BadOption } {
+    let session = provide { Hub.Plain, Llm.Curl } { open_session(o)? }
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(0)
+    defer std.sync.Channel.release(inbox)
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer std.sync.Channel.release(jobs)
+    let watch = std.sync.Channel.new<Vec<Endpoint>>(0)
+    defer std.sync.Channel.release(watch)
+    let answers = std.sync.Channel.new<Answer>(0)
+    defer std.sync.Channel.release(answers)
+    let stop = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move stop)
+    // Unlike `stop`, which Esc sets, this one only goes up once.
+    let closing = Shared.new_atomic<bool>(false)
+    defer Shared.release_atomic(move closing)
+    let motion = !o.no_motion && std.sys.Env.var("NO_COLOR") is .None
+    let config = tui.RunConfig { title: "Hemogoblin", tick_ms: if motion { 80 } else { 250 } }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let u = Ui.new(motion)
+    u.queued = std.text.join(o.task, " ").trim()
+    u.queued_team = o.team
+    let waker = wake.waker()
+    let status = 1i32
+    scope {
+        let agent = fork {
+            provide { Hub.Screen(inbox, waker, answers, stop), Llm.Curl } { worker(session.clone(), jobs, watch) }
+        }
+        let every = o.poll * 1000
+        let scout = fork {
+            provide { Hub.Screen(inbox, waker, answers, closing), Llm.Curl } { poller(watch, every) }
+        }
+        status = tui.run(
+            mut rt, mut u, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move m => { on_message(mut s, move m); deliver(mut s, jobs, answers, stop) } },
+            { mut s, ev, bytes => { on_input(mut s, ev, bytes); deliver(mut s, jobs, answers, stop) } },
+        )
+        // However the loop ended, the worker must hear about it or the scope never closes.
+        set_flag(stop, true)
+        set_flag(closing, true)
+        std.sync.Channel.close(watch)
+        let _ = answers.try_send(.Ruling(.Deny))
+        std.sync.Channel.close(answers)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.join_ok(move agent)
+        std.tasks.Task.join_ok(move scout)
+    }
+    if status == 0 { 0 } else { 1 }
+}

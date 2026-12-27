@@ -1,0 +1,203 @@
+/// Shared data types: the conversation, what a turn emits, and the two services the agent talks through.
+namespace hemo
+
+pub const VERSION: str = "0.2.0"
+
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub args: str
+}
+
+pub struct Message {
+    pub role: str
+    pub content: str
+    pub calls: Vec<ToolCall> = []
+    pub call_id: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct Usage {
+    pub prompt: u64 = 0
+    pub completion: u64 = 0
+}
+
+pub struct Reply {
+    pub text: str = ""
+    pub calls: Vec<ToolCall> = []
+    pub usage: Usage = Usage {}
+    pub finish: str = ""
+}
+
+/// Where requests go. `key` is empty for local servers.
+pub struct Endpoint {
+    pub name: str
+    pub url: str
+    pub key: str
+}
+
+/// Four error tiers. Only `Recoverable` is retried.
+@derive(Copy, Eq)
+pub enum ErrorClass { Recoverable, Agent, Environment, Fatal }
+
+pub fn ErrorClass.label(c: ErrorClass) -> str {
+    match c {
+        .Recoverable => "RECOVERABLE",
+        .Agent => "AGENT_ERROR",
+        .Environment => "ENVIRONMENT_ERROR",
+        .Fatal => "FATAL",
+    }
+}
+
+pub struct LlmError {
+    pub class: ErrorClass
+    pub status: u64
+    pub message: str
+}
+
+/// The user stopped the turn.
+@derive(Copy)
+pub struct Stopped {}
+
+@derive(Copy, Eq, Ord, std.Json)
+pub enum Risk { Low, Medium, High, Critical }
+
+pub fn Risk.label(r: Risk) -> str {
+    match r { .Low => "low", .Medium => "medium", .High => "high", .Critical => "critical" }
+}
+
+/// One file as a tool left it. `before` is `None` when the tool created the file.
+@derive(std.Json)
+pub struct FileChange {
+    pub path: str
+    pub before: Option<str>
+    pub after: str
+    pub added: u64
+    pub removed: u64
+    /// Too large to keep whole, so `/rewind` must not restore it.
+    pub truncated: bool = false
+    pub deleted: bool = false
+}
+
+pub struct ToolResult {
+    pub ok: bool
+    pub output: str
+    pub change: Option<FileChange> = .None
+    /// A default the harness picked because nobody answered.
+    pub assumption: str = ""
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Level { Info, Good, Warn, Bad }
+
+@derive(Copy, Eq, std.Json)
+pub enum LaneStatus { Active, Done, Skipped }
+
+@derive(std.Json)
+pub struct Ran { pub command: str, pub ok: bool }
+
+@derive(std.Json)
+pub struct RoleTokens { pub role: str, pub tokens: u64 }
+
+/// What happened in a turn, computed from tool results and never from the model's own report.
+@derive(std.Json)
+pub struct Digest {
+    pub goal: str = ""
+    pub status: str = ""
+    pub ms: u64 = 0
+    pub steps: u64 = 0
+    pub usage: Usage = Usage {}
+    pub changes: Vec<FileChange> = []
+    pub commands: Vec<Ran> = []
+    pub assumptions: Vec<str> = []
+    pub roles: Vec<RoleTokens> = []
+}
+
+/// One line of the sign-in list.
+@derive(std.Json)
+pub struct ProviderRow {
+    pub id: str
+    pub label: str
+    pub state: str
+    pub keys_page: str
+    pub local: bool
+    pub saved: bool
+    pub custom: bool = false
+}
+
+@derive(std.Json)
+pub enum Event {
+    TurnStart { task: str, team: bool }
+    Step { current: u64, max: u64 }
+    Text { text: str }
+    Think { text: str }
+    ToolStart { id: str, name: str, target: str, args: str }
+    ToolDone { id: str, name: str, ok: bool, output: str, ms: u64, added: u64, removed: u64, diff: str }
+    Tokens { usage: Usage }
+    Note { level: Level, text: str }
+    Lane { role: str, status: LaneStatus, tokens: u64 }
+    Sandbox { total: u64, sandboxed: u64, timed_out: u64 }
+    Ask { question: str, options: Vec<str>, free: bool }
+    Approve { name: str, detail: str, risk: Risk }
+    /// The models a provider serves right now.
+    Catalog { provider: str, names: Vec<str> }
+    /// A round of checks over every provider is done.
+    Polled
+    Providers { rows: Vec<ProviderRow>, forget: bool }
+    SignedIn { provider: str, names: Vec<str>, note: str }
+    SignInFailed { error: str, bad_key: bool }
+    SignedOut { provider: str }
+    TurnDone { digest: Digest, report: str }
+    Runs { paths: Vec<str>, titles: Vec<str> }
+    Status { locked: bool, model: str, endpoint: str, workdir: str, branch: str, sandboxed: bool, net: bool, context: u64 }
+    /// Recorded events follow until `on` is false.
+    Replay { on: bool }
+    /// The worker is idle again.
+    Idle
+}
+
+@derive(Copy, Eq)
+pub enum Verdict { Once, Always, Deny }
+
+/// The agent's only way to reach whoever is watching: the terminal UI, plain stdout, or a test.
+pub service Hub {
+    fn emit(move e: Event);
+    fn ask(question: str, options: Vec<str>, free: bool) -> Option<str>;
+    fn approve(name: str, detail: str, risk: Risk) -> Verdict;
+    fn cancelled() -> bool;
+}
+
+/// Sends one chat-completions request and streams it into [[Hub]] as it arrives.
+pub service Llm {
+    fn complete(ep: Endpoint, body: str) -> Reply fails { LlmError, Stopped };
+    /// Fetches `path` under the endpoint and returns the body.
+    fn get(ep: Endpoint, path: str) -> str fails { LlmError };
+}
+
+/// What the interface asks the worker to do.
+pub enum Job {
+    Turn { task: str, team: bool }
+    /// Checks every provider's models now.
+    Refresh
+    /// `provider` is empty to stay with the current one.
+    Model { provider: str, name: str, save: bool }
+    Providers { forget: bool }
+    SignIn { provider: str, url: str, key: str }
+    SignOut { provider: str }
+    Open { url: str }
+    Dir { path: str }
+    Rewind { turn: u64 }
+    Runs
+    Replay { path: str, speed: u64 }
+    Net { on: bool }
+    Skills
+    Report
+    Fresh
+    Quit
+}
+
+/// The answer to [[Event.Ask]] or [[Event.Approve]].
+pub enum Answer {
+    Text { text: Option<str> }
+    Ruling { verdict: Verdict }
+}

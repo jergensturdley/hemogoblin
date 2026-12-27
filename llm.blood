@@ -1,0 +1,382 @@
+/// OpenAI-compatible streaming over the system `curl`, so API keys use its audited TLS and not
+/// Blood's pre-alpha one. The key and the body go through curl's stdin, never through argv.
+namespace hemo
+
+const DATA_TAG: str = "data:"
+const STATUS_TAG: str = "@@hemo-status:"
+
+/// Appends `s` as a JSON string literal.
+pub fn push_json(mut out: str, s: str) { out.push(std.json.encode<str>(s)) }
+
+pub fn json_text(v: std.json.Value, key: str) -> str {
+    let .Some(f) = v.get_view(key) else { return "" }
+    f.as_str() ?? ""
+}
+
+pub fn json_u64(v: std.json.Value, key: str) -> u64 {
+    let .Some(f) = v.get_view(key) else { return 0 }
+    f.as_u64() ?? 0
+}
+
+/// `plain` leaves out the usage option, which some servers refuse.
+pub fn request_body(model: str, messages: Vec<Message>, tools: str, plain: bool) -> str {
+    let out = "{\"model\":"
+    push_json(mut out, model)
+    out.push(",\"stream\":true")
+    if !plain { out.push(",\"stream_options\":{\"include_usage\":true}") }
+    out.push(",\"messages\":[")
+    for i in 0..messages.len() {
+        if i > 0 { out.push(",") }
+        push_message(mut out, messages[i])
+    }
+    out.push("]")
+    if !tools.is_empty() {
+        out.push(",\"tools\":")
+        out.push(tools)
+    }
+    out.push("}")
+    out
+}
+
+priv fn push_message(mut out: str, m: Message) {
+    out.push("{\"role\":")
+    push_json(mut out, m.role)
+    out.push(",\"content\":")
+    push_json(mut out, m.content)
+    if !m.call_id.is_empty() {
+        out.push(",\"tool_call_id\":")
+        push_json(mut out, m.call_id)
+    }
+    if m.calls.len() > 0 {
+        out.push(",\"tool_calls\":[")
+        for i in 0..m.calls.len() {
+            if i > 0 { out.push(",") }
+            out.push("{\"id\":")
+            push_json(mut out, m.calls[i].id)
+            out.push(",\"type\":\"function\",\"function\":{\"name\":")
+            push_json(mut out, m.calls[i].name)
+            out.push(",\"arguments\":")
+            push_json(mut out, m.calls[i].args)
+            out.push("}}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+}
+
+/// Quotes a value for a curl config file.
+priv fn push_curl(mut out: str, key: str, value: str) {
+    out.push(key)
+    out.push(" = \"")
+    out.push(value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r"))
+    out.push("\"\n")
+}
+
+/// `http://` reaches this machine only; a key must never cross a network in the clear.
+pub fn is_loopback(url: str) -> bool {
+    for p in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+        if url.starts_with(p) {
+            let rest = url[p.len()..url.len()]
+            return rest.is_empty() || rest.starts_with(":") || rest.starts_with("/")
+        }
+    }
+    false
+}
+
+priv fn curl_config(ep: Endpoint, path: str, body: str) -> str fails { LlmError } {
+    if !ep.key.is_empty() && !ep.url.starts_with("https://") && !is_loopback(ep.url) {
+        fail LlmError { class: .Environment, status: 0, message: "refusing to send an API key over plain http to ${ep.url}" }
+    }
+    let c = ""
+    push_curl(mut c, "url", "${ep.url}$path")
+    push_curl(mut c, "header", "Content-Type: application/json")
+    if !ep.key.is_empty() { push_curl(mut c, "header", "Authorization: Bearer ${ep.key}") }
+    // Anthropic takes the usual header for chat, but its model list wants its own.
+    if !ep.key.is_empty() && body.is_empty() && ep.url.starts_with("https://api.anthropic.com/") {
+        push_curl(mut c, "header", "x-api-key: ${ep.key}")
+        push_curl(mut c, "header", "anthropic-version: 2023-06-01")
+        push_curl(mut c, "url-query", "limit=1000")
+    }
+    push_curl(mut c, "write-out", "\n$STATUS_TAG%{http_code}\n")
+    if !body.is_empty() { push_curl(mut c, "data-binary", body) }
+    c
+}
+
+/// Folds the stream's chunks into one [[Reply]].
+pub struct Sse {
+    pub reply: Reply = Reply {}
+    pub raw: str = ""
+    pub raw_max: u64 = 4000
+    pub status: u64 = 0
+    pub done: bool = false
+    pub error: str = ""
+}
+
+/// Feeds one line; returns the text and the reasoning it added.
+pub fn Sse.line(mut s: Sse, line: str) -> (str, str) {
+    if line.starts_with(STATUS_TAG) {
+        s.status = std.num.parse_u64(line[STATUS_TAG.len()..line.len()].trim()) ?? 0
+        return ("", "")
+    }
+    if !line.starts_with(DATA_TAG) {
+        if s.raw.len() < s.raw_max { s.raw.push(line) }
+        return ("", "")
+    }
+    let data = line[DATA_TAG.len()..line.len()].trim()
+    if data == "[DONE]" {
+        s.done = true
+        return ("", "")
+    }
+    let parsed = try std.json.Value.parse(data)
+    let .Ok(v) = parsed else { return ("", "") }
+    if v.get_view("error") is .Some(e) {
+        let m = json_text(e, "message")
+        s.error = if m.is_empty() { e.encode() } else { m }
+    }
+    if v.get_view("usage") is .Some(u) {
+        if u.is_object() {
+            s.reply.usage = Usage { prompt: json_u64(u, "prompt_tokens"), completion: json_u64(u, "completion_tokens") }
+        }
+    }
+    let .Some(choices) = v.get_view("choices") else { return ("", "") }
+    let .Some(choice) = choices.at_view(0) else { return ("", "") }
+    let finish = json_text(choice, "finish_reason")
+    if !finish.is_empty() { s.reply.finish = finish }
+    let .Some(delta) = choice.get_view("delta") else { return ("", "") }
+    if delta.get_view("tool_calls") is .Some(calls) {
+        for i in 0..calls.len() {
+            if calls.at_view(i) is .Some(c) { s.tool_delta(c) }
+        }
+    }
+    let text = json_text(delta, "content")
+    s.reply.text.push(text)
+    let think = json_text(delta, "reasoning_content")
+    if think.is_empty() { think = json_text(delta, "reasoning") }
+    (text, think)
+}
+
+fn Sse.tool_delta(mut s: Sse, c: std.json.Value) {
+    let at = json_u64(c, "index")
+    if at > 63 { return }
+    while s.reply.calls.len() <= at {
+        s.reply.calls.push(ToolCall { id: "", name: "", args: "" })
+    }
+    let id = json_text(c, "id")
+    if !id.is_empty() { s.reply.calls[at].id = id }
+    if c.get_view("function") is .Some(f) {
+        s.reply.calls[at].name.push(json_text(f, "name"))
+        s.reply.calls[at].args.push(json_text(f, "arguments"))
+    }
+}
+
+/// Retry only what a second try can fix.
+pub fn classify(status: u64, message: str) -> ErrorClass {
+    if status == 408 || status == 409 || status == 425 || status == 429 || status >= 500 { return .Recoverable }
+    if status == 401 || status == 403 || status == 404 { return .Environment }
+    if status >= 400 { return .Agent }
+    let m = std.text.lower(message)
+    for marker in ["rate limit", "timed out", "timeout", "stream ended", "reset", "couldn't connect", "failed to connect", "empty reply", "could not connect"] {
+        if m.contains(marker) { return .Recoverable }
+    }
+    .Environment
+}
+
+priv fn llm_error(status: u64, message: str) -> LlmError {
+    LlmError { class: classify(status, message), status, message: message.clone() }
+}
+
+priv fn io_error(e: std.sys.IoError) -> LlmError {
+    LlmError { class: .Environment, status: 0, message: "curl: $e" }
+}
+
+fn said(v: std.json.Value) -> str {
+    if v.get_view("error") is .Some(e) {
+        let m = json_text(e, "message")
+        return if m.is_empty() { json_text(v, "error") } else { m }
+    }
+    let d = json_text(v, "detail")
+    if d.is_empty() { json_text(v, "message") } else { d }
+}
+
+/// The server's own message, dug out of an error body.
+priv fn error_message(s: Sse, stderr: str) -> str {
+    if !s.error.is_empty() { return s.error.clone() }
+    if (try std.json.Value.parse(s.raw)) is .Ok(v) {
+        // Google wraps the object in a list.
+        let m = if v.is_array() { match v.at_view(0) { .Some(first) => said(first), .None => "" } } else { said(v) }
+        if !m.is_empty() { return m }
+    }
+    if !stderr.trim().is_empty() { return stderr.trim() }
+    if !s.raw.trim().is_empty() { return clip(s.raw.trim(), 300) }
+    "HTTP ${s.status}"
+}
+
+priv fn curl_command() -> std.sys.Command {
+    let c = std.sys.command("/usr/bin/curl")
+    c.args = ["--silent", "--show-error", "--no-buffer", "--connect-timeout", "10", "--speed-limit", "1", "--speed-time", "180", "--proto", "=http,https", "--config", "-"]
+    c
+}
+
+/// Reads the child to EOF. False means the user stopped it.
+priv fn pump(mut child: std.sys.IoChild, mut sse: Sse) -> bool needs { Hub } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+    let line = std.bytes.Bytes.new()
+    loop {
+        if Hub.cancelled() { return false }
+        chunk.clear()
+        let got = child.read_stdout_within(mut chunk, 100_000_000) catch {
+            std.sys.IoError { kind, path } => if kind is .TimedOut { continue } else { fail std.sys.IoError { kind, path } }
+        }
+        if got == 0 { break }
+        for b in chunk.view_of() {
+            if b == '\n' {
+                feed(mut sse, line)
+                line.clear()
+            } else {
+                line.push_byte(b)
+            }
+        }
+    }
+    feed(mut sse, line)
+    true
+}
+
+priv fn feed(mut sse: Sse, line: std.bytes.Bytes) needs { Hub } {
+    let (text, think) = sse.line(lossy(line.view_of()))
+    if !think.is_empty() { Hub.emit(.Think(think)) }
+    if !text.is_empty() { Hub.emit(.Text(text)) }
+}
+
+pub fn lossy(bytes: [u8]) -> str { std.sys.decode_utf8_lossy(bytes.to_vec()) }
+
+pub layer Llm.Curl: Llm needs { std.sys.Process, Hub } {
+    fn complete(ep: Endpoint, body: str) -> Reply fails { LlmError, Stopped } {
+        let config = curl_config(ep, "/chat/completions", body)?
+        let sse = Sse {}
+        let child = std.sys.spawn_io(curl_command(), std.sys.SpawnOptions.piped()) catch { e => fail io_error(e) }
+        let ran = try {
+            child.write_all(config)?
+            child.close_stdin()
+            pump(mut child, mut sse)?
+        }
+        let .Ok(finished) = ran else {
+            std.sys.IoChild.abort(move child)
+            fail llm_error(0, "curl stopped before the reply finished")
+        }
+        if !finished {
+            std.sys.IoChild.abort(move child)
+            fail Stopped {}
+        }
+        let out = std.sys.IoChild.close(move child) catch { e => fail io_error(e) }
+        if sse.status < 200 || sse.status > 299 || !sse.error.is_empty() {
+            fail llm_error(sse.status, error_message(sse, out.stderr))
+        }
+        if !sse.done && sse.reply.finish.is_empty() {
+            fail LlmError { class: .Recoverable, status: sse.status, message: "the stream ended before the reply finished" }
+        }
+        sse.reply
+    }
+
+    fn get(ep: Endpoint, path: str) -> str fails { LlmError } {
+        let config = curl_config(ep, path, "")?
+        config.push("max-time = 12\n")
+        let sse = Sse { raw_max: 16_000_000 }
+        let child = std.sys.spawn_io(curl_command(), std.sys.SpawnOptions.piped()) catch { e => fail io_error(e) }
+        let ran = try {
+            child.write_all(config)?
+            child.close_stdin()
+            pump(mut child, mut sse)?
+        }
+        // A stop ends this too, so leaving never waits for a slow server.
+        if !((ran) is .Ok(true)) {
+            std.sys.IoChild.abort(move child)
+            fail LlmError { class: .Environment, status: 0, message: STOPPED }
+        }
+        let out = std.sys.IoChild.close(move child) catch { e => fail io_error(e) }
+        if sse.status < 200 || sse.status > 299 { fail llm_error(sse.status, error_message(sse, out.stderr)) }
+        sse.raw
+    }
+}
+
+pub const STOPPED: str = "stopped"
+
+/// Model names from `{"data": [..]}`, or from the bare list some servers send.
+pub fn parse_models(body: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if (try std.json.Value.parse(body)) is .Ok(v) {
+        if v.is_array() { model_ids(v, mut names) } else if v.get_view("data") is .Some(list) { model_ids(list, mut names) }
+    }
+    names.sort()
+    names
+}
+
+fn model_ids(list: std.json.Value, mut names: Vec<str>) {
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(m) {
+            let id = json_text(m, "id")
+            // Gemini lists `models/x` and is called with `x`.
+            if id.starts_with("models/") { id = after(id, 7) }
+            if !id.is_empty() { names.push(id) }
+        }
+    }
+}
+
+/// At most `max` bytes, cut on a character boundary.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    let out = s[0..cut].clone()
+    out.push("…")
+    out
+}
+
+test "a streamed reply folds text, tool calls and usage" {
+    let s = Sse {}
+    let (a, _) = s.line("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}")
+    let (b, _) = s.line("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}")
+    let (_, t) = s.line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}")
+    assert a == "Hel" && b == "lo" && t == "hmm"
+    let _ = s.line("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"pa\"}}]}}]}")
+    let _ = s.line("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}")
+    let _ = s.line("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}")
+    let _ = s.line("data: [DONE]")
+    assert s.reply.text == "Hello" && s.done
+    assert s.reply.calls.len() == 1 && s.reply.calls[0].args == "{\"path\":1}"
+    assert s.reply.usage.prompt == 12 && s.reply.finish == "tool_calls"
+}
+
+test "a key never leaves over plain http" {
+    let remote = Endpoint { name: "x", url: "http://10.0.0.5/v1", key: "k" }
+    assert (try curl_config(remote, "/models", "")) is .Err(_)
+    let spoof = Endpoint { name: "x", url: "http://localhost.evil.test/v1", key: "k" }
+    assert (try curl_config(spoof, "/models", "")) is .Err(_)
+    let local = Endpoint { name: "x", url: "http://localhost:1234/v1", key: "k" }
+    assert (try curl_config(local, "/models", "")) is .Ok(_)
+}
+
+test "curl config values cannot break out of their quotes" {
+    let c = ""
+    push_curl(mut c, "url", "a\"\nproxy = \"evil\\")
+    assert c == "url = \"a\\\"\\nproxy = \\\"evil\\\\\"\n"
+}
+
+test "errors are classified by status first" {
+    assert classify(429, "") == .Recoverable
+    assert classify(401, "rate limit") == .Environment
+    assert classify(400, "") == .Agent
+}
+
+test "model lists and errors come in several shapes" {
+    assert parse_models("{\"data\":[{\"id\":\"models/b\"},{\"id\":\"a\"}]}").len() == 2
+    assert parse_models("[{\"id\":\"x\"}]")[0] == "x" && parse_models("<html>").len() == 0
+    for body in ["[{\"error\":{\"message\":\"no\"}}]", "{\"error\":\"no\"}", "{\"detail\":\"no\"}", "{\"error\":{\"message\":\"no\"}}"] {
+        assert error_message(Sse { raw: body.clone() }, "") == "no"
+    }
+}
+
+test "anthropic's model list gets its own headers and nobody else does" {
+    let a = curl_config(Endpoint { name: "a", url: "https://api.anthropic.com/v1", key: "k" }, "/models", "")?
+    assert a.contains("x-api-key: k")
+    let spoof = curl_config(Endpoint { name: "a", url: "https://api.anthropic.com.evil.test/v1", key: "k" }, "/models", "")?
+    assert !spoof.contains("x-api-key")
+}

@@ -1,0 +1,284 @@
+/// Turns text, markdown, code and diffs into styled, wrapped lines.
+namespace hemo
+
+@derive(Copy)
+pub struct Pen {
+    pub fg: u32 = BONE
+    pub bg: u32 = BG
+    pub bold: bool = false
+    pub dim: bool = false
+    pub italic: bool = false
+}
+
+pub struct Seg {
+    pub text: str
+    pub pen: Pen
+}
+
+pub struct Line {
+    pub segs: Vec<Seg> = []
+    /// Fills the row past the text.
+    pub fill: u32 = BG
+}
+
+pub fn seg(text: str, pen: Pen) -> Seg { Seg { text: text.clone(), pen } }
+/// `s[from..to]` as its own segment.
+fn piece(s: str, from: u64, to: u64, pen: Pen) -> Seg { Seg { text: s[from..to].clone(), pen } }
+
+fn after(s: str, from: u64) -> str { s[from..s.len()].clone() }
+
+pub fn line_of(text: str, pen: Pen) -> Line { Line { segs: [seg(text, pen)], fill: pen.bg } }
+
+pub fn text_width(s: str) -> u64 { ui.tokens.str_width_with(s, ui.tokens.WidthMethod.Unicode) }
+
+/// Untrusted text as something a terminal can show: no control sequences, tabs as spaces.
+pub fn clean(s: str) -> str { terminal.sanitize(s.replace("\r\n", "\n").replace("\t", "    ")) }
+
+/// Wraps at spaces, breaking only words longer than a whole line.
+pub fn wrap(segs: Vec<Seg>, width: u64, first: Seg, rest: Seg, fill: u32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let line = Line { segs: [first.clone()], fill }
+    let used = text_width(first.text)
+    let start = used
+    let room = std.num.max(width, start + 4)
+    for s in segs {
+        let words = s.text.split(" ")
+        for i in 0..words.len() {
+            let word = words[i].clone()
+            if i > 0 && used > start {
+                if used + 1 + text_width(word) > room {
+                    out.push(std.mem.replace(mut line, Line { segs: [rest.clone()], fill }))
+                    used = text_width(rest.text)
+                    start = used
+                } else {
+                    line.segs.push(seg(" ", s.pen))
+                    used += 1
+                }
+            }
+            while used + text_width(word) > room {
+                let b = ui.tokens.wrap_break(word, 0, word.len(), std.num.max(room - used, 1))
+                let cut = if b.end == 0 { word.len() } else { b.end }
+                line.segs.push(piece(word, 0, cut, s.pen))
+                word = word[cut..word.len()].clone()
+                out.push(std.mem.replace(mut line, Line { segs: [rest.clone()], fill }))
+                used = text_width(rest.text)
+                start = used
+                if word.is_empty() { break }
+            }
+            if !word.is_empty() {
+                used += text_width(word)
+                line.segs.push(seg(word, s.pen))
+            }
+        }
+    }
+    out.push(line)
+    out
+}
+
+pub fn wrap_plain(text: str, width: u64, prefix: str, pen: Pen) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for l in text.split("\n") { out.append_move(wrap([seg(l, pen)], width, seg(prefix, pen), seg(prefix, pen), pen.bg)) }
+    out
+}
+
+/// `**bold**` and `` `code` `` within a line.
+fn inline(text: str, pen: Pen) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let rest = text.clone()
+    loop {
+        let b = rest.find("**") ?? rest.len()
+        let c = rest.find("`") ?? rest.len()
+        let at = std.num.min(b, c)
+        if at == rest.len() { break }
+        let mark = if b < c { "**" } else { "`" }
+        let close = rest.find_from(mark, at + mark.len()) ?? rest.len()
+        if close == rest.len() { break }
+        if at > 0 { out.push(piece(rest, 0, at, pen)) }
+        let inner = rest[(at + mark.len())..close].clone()
+        out.push(Seg { text: inner, pen: if b < c { Pen { bold: true, fg: 0xFFFFFF, ..pen } } else { Pen { fg: AMBER, bg: RAISED, ..pen } } })
+        rest = rest[(close + mark.len())..rest.len()].clone()
+    }
+    if !rest.is_empty() { out.push(seg(rest, pen)) }
+    out
+}
+
+const KEYWORDS: [str; 62] = [
+    "fn", "let", "const", "var", "if", "else", "for", "while", "loop", "match", "return", "break", "continue", "struct", "enum", "impl", "trait", "pub", "use", "mod", "import", "from", "export", "default", "class", "extends", "new", "def", "elif", "try", "except", "catch", "finally", "raise", "throw", "async", "await", "yield", "lambda", "with", "as", "in", "is", "not", "and", "or", "None", "True", "False", "null", "true", "false", "function", "type", "interface", "package", "func", "defer", "go", "assert", "needs", "fails",
+]
+
+/// Light, language-agnostic colouring: strings, comments, numbers and common keywords.
+pub fn highlight(code: str, pen: Pen) -> Vec<Seg> {
+    let out: Vec<Seg> = []
+    let bs: [u8] = code
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        let from = i
+        let color = pen.fg
+        if b == '"' || b == '\'' || b == '`' {
+            i += 1
+            while i < bs.len() && bs[i] != b { i += if bs[i] == '\\' { 2 } else { 1 } }
+            i = std.num.min(i + 1, bs.len())
+            color = GREEN
+        } else if (b == '#' && (i == 0 || bs[i - 1] == ' ')) || (b == '/' && i + 1 < bs.len() && bs[i + 1] == '/' && (i == 0 || bs[i - 1] != ':')) {
+            i = bs.len()
+            color = FAINT
+        } else if std.text.is_ascii_alnum(b) || b == '_' {
+            while i < bs.len() && (std.text.is_ascii_alnum(bs[i]) || bs[i] == '_') { i += 1 }
+            let word: view str = code[from..i]
+            if contains_word(KEYWORDS, word) { color = BLOOD } else if std.text.is_ascii_digit(b) { color = AMBER } else if i < bs.len() && bs[i] == '(' { color = STEEL } else { continue }
+        } else {
+            i += 1
+            continue
+        }
+        i = code.floor_char_boundary(i)
+        if from > plain { out.push(piece(code, plain, from, pen)) }
+        out.push(piece(code, from, i, Pen { fg: color, ..pen }))
+        plain = i
+    }
+    if plain < bs.len() { out.push(piece(code, plain, code.len(), pen)) }
+    out
+}
+
+pub fn markdown(text: str, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let body = Pen {}
+    let in_code = false
+    for raw in text.split("\n") {
+        let l = raw.trim()
+        if l.starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if in_code {
+            let pen = Pen { bg: PANEL, ..body }
+            let edge = Seg { text: "▎ ", pen: Pen { fg: DEEP, bg: PANEL } }
+            out.append_move(wrap_code(highlight(raw, pen), width, edge))
+            continue
+        }
+        if l.is_empty() {
+            if out.len() > 0 && out[out.len() - 1].segs.len() > 0 { out.push(Line {}) }
+            continue
+        }
+        let hashes: u64 = 0
+        while hashes < l.len() && l.byte(hashes) == '#' { hashes += 1 }
+        let nothing = seg("", body)
+        if hashes > 0 && hashes < 5 && l.len() > hashes && l.byte(hashes) == ' ' {
+            let pen = Pen { fg: BLOOD, bold: true, ..body }
+            out.append_move(wrap(inline(after(l, hashes + 1), pen), width, nothing, nothing, BG))
+        } else if l.starts_with("- ") || l.starts_with("* ") {
+            let depth = std.num.min(indent_of(raw) / 2, 4)
+            let pad = " ".repeat(depth * 2)
+            out.append_move(wrap(inline(after(l, 2), body), width, Seg { text: "$pad• ", pen: Pen { fg: BLOOD, ..body } }, seg("$pad  ", body), BG))
+        } else if l.starts_with("> ") {
+            let bar = Seg { text: "│ ", pen: Pen { fg: EDGE, ..body } }
+            out.append_move(wrap(inline(after(l, 2), Pen { fg: DIM, italic: true, ..body }), width, bar, bar, BG))
+        } else {
+            out.append_move(wrap(inline(l, body), width, nothing, nothing, BG))
+        }
+    }
+    while out.len() > 0 && out[out.len() - 1].segs.len() == 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+fn indent_of(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == ' ' { n += 1 }
+    n
+}
+
+/// Code keeps its spaces, so it breaks at the edge and not between words.
+fn wrap_code(segs: Vec<Seg>, width: u64, edge: Seg) -> Vec<Line> {
+    let fill = edge.pen.bg
+    let out: Vec<Line> = []
+    let line = Line { segs: [edge.clone()], fill }
+    let start = text_width(edge.text)
+    let used = start
+    let room = std.num.max(width, start + 4)
+    for s in segs {
+        let rest = s.text.clone()
+        while used + text_width(rest) > room {
+            let cut = fitting(rest, room - used)
+            if cut == 0 && used == start { break }
+            line.segs.push(piece(rest, 0, cut, s.pen))
+            rest = rest[cut..rest.len()].clone()
+            out.push(std.mem.replace(mut line, Line { segs: [edge.clone()], fill }))
+            used = start
+        }
+        used += text_width(rest)
+        if !rest.is_empty() { line.segs.push(seg(rest, s.pen)) }
+    }
+    out.push(line)
+    out
+}
+
+/// Bytes of `s` that fit in `cols` cells.
+fn fitting(s: str, cols: u64) -> u64 {
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let next = at + d.len
+        let w = text_width(s[at..next])
+        if used + w > cols { break }
+        used += w
+        at = next
+    }
+    at
+}
+
+pub fn diff_view(diff: str, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let rows = diff.split("\n")
+    for i in 0..rows.len() {
+        let l: view str = rows[i]
+        if l.is_empty() { continue }
+        let (mark, fg, bg) = if l.starts_with("+") { ("+", GREEN, 0x0E1F15u32) } else if l.starts_with("-") { ("-", BLOOD, 0x2A0C11u32) } else { (" ", DIM, PANEL) }
+        if l.starts_with("@ ") || l.starts_with("⋯") {
+            out.push(line_of("  $l", Pen { fg: FAINT, bg: PANEL }))
+            continue
+        }
+        let edge = Seg { text: "  $mark ", pen: Pen { fg, bg, bold: true } }
+        let pen = Pen { fg: if mark == " " { DIM } else { BONE }, bg }
+        out.append_move(wrap_code(highlight(clean(after(l, 1)), pen), width, edge))
+    }
+    out
+}
+
+priv fn plain_text(l: Line) -> str {
+    let s = ""
+    for g in l.segs { s.push(g.text) }
+    s
+}
+
+test "wrapping keeps every word and the width" {
+    let pen = Pen {}
+    let lines = wrap([seg("the quick brown fox jumps", pen)], 10, seg("- ", pen), seg("  ", pen), BG)
+    for l in lines { assert text_width(plain_text(l)) <= 10 }
+    assert plain_text(lines[0]) == "- the" || plain_text(lines[0]) == "- the quick" || plain_text(lines[0]) == "- the "
+    let long = wrap([seg("abcdefghijklmnopqrstuvwxyz", pen)], 10, seg("", pen), seg("", pen), BG)
+    assert long.len() == 3
+}
+
+test "markdown styles headings, lists and code" {
+    let l = markdown("# Title\n\nuse `x` and **y**\n- one\n```py\nreturn 1\n```", 40)
+    assert plain_text(l[0]) == "Title" && l[0].segs[1].pen.bold
+    assert plain_text(l[2]) == "use x and y"
+    assert plain_text(l[3]) == "• one"
+    assert plain_text(l[4]) == "▎ return 1" && l[4].segs[1].pen.fg == BLOOD
+}
+
+test "highlighting loses nothing" {
+    for c in ["let s = \"a\\\"b\" // é", "x = 'open", "url http://a.b/c", "héllo(1)", "\"é"] {
+        let joined = ""
+        for s in highlight(c, Pen {}) { joined.push(s.text) }
+        assert joined == c
+    }
+}
+
+test "wide characters wrap by width" {
+    let l = diff_view("+日本語日本語日本語", 12)
+    for x in l { assert text_width(plain_text(x)) <= 12 }
+    assert l.len() == 3
+}

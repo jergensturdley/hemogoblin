@@ -1,0 +1,293 @@
+/// What Hemogoblin keeps in its own folder: settings, skills, replay logs, reports and incidents.
+/// Nothing here is written without passing through [[redact]].
+namespace hemo
+
+@derive(std.Json)
+pub struct Settings {
+    pub provider: str = ""
+    pub url: str = ""
+    pub model: str = ""
+}
+
+pub fn load_settings(home: str) -> Settings needs { std.sys.Fs } {
+    let text = read_opt("$home/config.json") ?? "{}"
+    std.json.decode<Settings>(text) ?? Settings {}
+}
+
+pub fn save_settings(home: str, s: Settings) -> bool needs { std.sys.Fs } {
+    (try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text("$home/config.json", std.json.encode<Settings>(s))?
+    }) is .Ok(_)
+}
+
+// ---- skills ----
+
+pub struct Skill {
+    pub name: str
+    pub about: str
+    pub path: str
+}
+
+fn front_matter(text: str, key: str) -> str {
+    let lines = text.split("\n")
+    if lines[0].trim() != "---" { return "" }
+    for i in 1..lines.len() {
+        let l = lines[i].trim()
+        if l == "---" { return "" }
+        if l.starts_with("$key:") { return std.text.trim_matches(l[(key.len() + 1)..l.len()].trim(), "\"") }
+    }
+    ""
+}
+
+/// Earlier roots win when two skills share a name. Project skills come last.
+pub fn find_skills(site: Site) -> Vec<Skill> needs { std.sys.Fs } {
+    let out: Vec<Skill> = []
+    for root in ["${site.home}/skills", "${site.user_home}/.skills", "${site.workdir}/.hemogoblin/skills", "${site.workdir}/skills"] {
+        for f in walk_files(root, root, 400) {
+            if leaf_name(f) != "SKILL.md" { continue }
+            let path = "$root/$f"
+            let text = read_opt(path) ?? ""
+            let name = front_matter(text, "name")
+            if name.is_empty() { name = leaf_name(std.path.parent(path) ?? "skill") }
+            let known = false
+            for s in out { if s.name == name { known = true } }
+            if !known { out.push(Skill { name, about: clip(front_matter(text, "description"), 240), path }) }
+        }
+    }
+    out
+}
+
+pub fn load_skill(skills: Vec<Skill>, name: str) -> ToolResult needs { std.sys.Fs } {
+    for s in skills {
+        if s.name == name { return done(clip(read_opt(s.path) ?? "", MAX_OUTPUT)) }
+    }
+    failed("no skill named $name")
+}
+
+pub fn install_skill(site: Site, name: str, content: str) -> ToolResult needs { std.sys.Fs } {
+    if name.is_empty() || name.len() > 64 { return failed("a skill name has 1 to 64 characters") }
+    let bs: [u8] = name
+    for b in bs { if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return failed("a skill name has only letters, digits, - and _") } }
+    let dir = "${site.home}/skills/$name"
+    let wrote = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/SKILL.md", content)?
+    }
+    if wrote is .Ok(_) { done("installed $name") } else { failed("could not write $dir") }
+}
+
+// ---- replay logs ----
+
+@derive(std.Json)
+pub struct Stamped {
+    pub ms: u64
+    pub ev: Event
+}
+
+pub fn append_log(path: str, trace: Vec<Stamped>, from: u64) needs { std.sys.Fs } {
+    let text = ""
+    for i in from..trace.len() {
+        text.push(redact(std.json.encode<Stamped>(trace[i])))
+        text.push("\n")
+    }
+    let _ = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    }
+}
+
+pub fn read_log(path: str) -> Vec<Stamped> needs { std.sys.Fs } {
+    let out: Vec<Stamped> = []
+    for l in (read_opt(path) ?? "").split("\n") {
+        if (try std.json.decode<Stamped>(l)) is .Ok(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+pub struct RunFile {
+    pub path: str
+    pub title: str
+}
+
+/// Recorded runs, newest first, titled by their first task.
+pub fn list_runs(home: str) -> Vec<RunFile> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list("$home/runs") ?? [] { if e.name.ends_with(".jsonl") { names.push(e.name.clone()) } }
+    names.sort()
+    names.reverse()
+    let out: Vec<RunFile> = []
+    for n in names {
+        if out.len() >= 40 { break }
+        let path = "$home/runs/$n"
+        for s in read_log(path) {
+            if s.ev is .TurnStart { task, .. } {
+                out.push(RunFile { path: path.clone(), title: clip(task.replace("\n", " "), 70) })
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn write_incident(home: str, now_ms: u64, e: LlmError, attempts: u64) needs { std.sys.Fs } {
+    let text = "{\"at_ms\":$now_ms,\"error_classification\":\"${e.class.label()}\",\"status\":${e.status},\"attempts\":$attempts,\"root_cause\":"
+    push_json(mut text, redact(e.message))
+    text.push("}\n")
+    let dir = "$home/incidents"
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/$now_ms.json", text)?
+    }
+}
+
+// ---- rewind ----
+
+pub struct RewindReport {
+    pub restored: u64 = 0
+    pub skipped: Vec<str> = []
+}
+
+/// Puts files back to how they were before turn `target` (0-based), newest change first. A file that
+/// no longer matches what the turn left is skipped: rewind never overwrites an edit it didn't see.
+pub fn rewind(workdir: str, mut turns: Vec<Digest>, target: u64) -> RewindReport needs { std.sys.Fs } {
+    let rep = RewindReport {}
+    let t = turns.len()
+    while t > target {
+        t -= 1
+        let changes = std.mem.replace(mut turns[t].changes, [])
+        let i = changes.len()
+        while i > 0 {
+            i -= 1
+            let why = undo(workdir, changes[i])
+            if why.is_empty() { rep.restored += 1 } else { rep.skipped.push("${changes[i].path}: $why") }
+        }
+    }
+    rep
+}
+
+fn undo(workdir: str, c: FileChange) -> str needs { std.sys.Fs } {
+    if c.truncated { return "too large to have been recorded" }
+    let .Ok(full) = confine(workdir, c.path) else { return "outside the project or behind a symlink" }
+    let now = read_opt(full)
+    if c.deleted {
+        if now is .Some(_) { return "exists again since the turn" }
+    } else if now is .None || (now ?? "") != c.after {
+        return "changed since the turn"
+    }
+    let ok = match c.before {
+        .Some(text) => (try {
+            std.sys.Fs.make_dir_all(std.path.parent(full) ?? "/")?
+            std.sys.write_text(full, text)?
+        }) is .Ok(_),
+        .None => (try std.sys.Fs.remove(full)) is .Ok(_),
+    }
+    if ok { "" } else { "could not write it" }
+}
+
+// ---- report ----
+
+fn esc(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+pub fn fmt_ms(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    let s = ms / 1000
+    if s < 60 { return "$s.${(ms % 1000) / 100}s" }
+    if s < 3600 { return "${s / 60}m ${s % 60}s" }
+    "${s / 3600}h ${(s % 3600) / 60}m"
+}
+
+pub fn fmt_tokens(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 1_000_000 { return "${n / 1000}.${(n % 1000) / 100}k" }
+    "${n / 1_000_000}.${(n % 1_000_000) / 100_000}M"
+}
+
+const REPORT_CSS: str = "body{margin:0 auto;max-width:860px;padding:40px 20px;background:#0d0709;color:#e8dcdc;font:15px/1.6 ui-monospace,Menlo,monospace}h1{font-size:20px;color:#ff4d5e}h2{font-size:14px;color:#c98b90;margin:32px 0 8px}pre{background:#170c0f;border:1px solid #331a1f;padding:12px;overflow:auto;border-radius:6px;white-space:pre-wrap}.add{color:#7ddc9a}.del{color:#ff7a85}.dim{color:#94787b}details{margin:8px 0}summary{cursor:pointer}.bad{color:#ff7a85}"
+
+pub fn report_html(d: Digest, trace: Vec<Stamped>, model: str) -> str {
+    let h = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Hemogoblin run</title><style>$REPORT_CSS</style>"
+    h.push("<h1>${esc(clip(d.goal, 400))}</h1><p class=dim>${esc(d.status)} · ${fmt_ms(d.ms)} · ${d.steps} steps · ${fmt_tokens(d.usage.prompt)} in, ${fmt_tokens(d.usage.completion)} out · ${esc(model)}</p>")
+    if d.changes.len() > 0 { h.push("<h2>Files</h2>") }
+    for c in d.changes {
+        h.push("<details open><summary>${esc(c.path)} <span class=add>+${c.added}</span> <span class=del>-${c.removed}</span></summary><pre>")
+        for l in render_diff(diff_lines(c.before ?? "", c.after), 3, 400).split("\n") {
+            let class = if l.starts_with("+") { "add" } else if l.starts_with("-") { "del" } else { "dim" }
+            h.push("<span class=$class>${esc(l)}</span>\n")
+        }
+        h.push("</pre></details>")
+    }
+    if d.assumptions.len() > 0 { h.push("<h2>Assumptions</h2>") }
+    for a in d.assumptions { h.push("<p>${esc(a)}</p>") }
+    h.push("<h2>Run</h2>")
+    for s in trace {
+        match s.ev {
+            .Text(text) => h.push("<p>${esc(text).replace("\n", "<br>")}</p>"),
+            .Think(text) => h.push("<details><summary class=dim>reasoning</summary><pre>${esc(text)}</pre></details>"),
+            .ToolDone { name, ok, output, ms, .. } => h.push("<details><summary class=${if ok { "dim" } else { "bad" }}>${esc(name)} · ${fmt_ms(ms)}</summary><pre>${esc(output)}</pre></details>"),
+            .Note { text, .. } => h.push("<p class=dim>${esc(text)}</p>"),
+            _ => {}
+        }
+    }
+    h
+}
+
+pub fn write_report(home: str, run_id: str, keep: bool, html: str) -> str needs { std.sys.Fs } {
+    let path = if keep { "$home/reports/$run_id.html" } else { "$home/last-run.html" }
+    let ok = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text(path, redact(html))?
+    }
+    if ok is .Ok(_) { path } else { "" }
+}
+
+test "rewind restores, deletes and refuses to clobber" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a", "new")?
+        std.sys.write_text("/w/made", "x")?
+        std.sys.write_text("/w/touched", "edited by hand")?
+        let turns: Vec<Digest> = [
+            Digest { changes: [file_change("a", .Some("old"), "mid"), file_change("touched", .Some("o"), "agent")] },
+            Digest { changes: [file_change("a", .Some("mid"), "new"), file_change("made", .None, "x")] },
+        ]
+        let gone = file_change("gone", .Some("back"), "")
+        gone.deleted = true
+        turns[1].changes.push(gone)
+        let r = rewind("/w", mut turns, 0)
+        assert r.restored == 4 && r.skipped.len() == 1
+        assert std.sys.Fs.read_text("/w/a")? == "old"
+        assert std.sys.Fs.read_text("/w/gone")? == "back"
+        assert std.sys.Fs.read_text("/w/touched")? == "edited by hand"
+        assert !std.sys.Fs.exists("/w/made")?
+        assert rewind("/w", mut turns, 0).restored == 0
+    }
+}
+
+test "a logged run reads back without its secrets" {
+    provide { std.sys.MemFs } {
+        let trace: Vec<Stamped> = [
+            Stamped { ms: 1, ev: .TurnStart { task: "say \"hi\"\nsk-abcdefghij0123456789", team: false } },
+            Stamped { ms: 9, ev: .TurnDone { digest: Digest { goal: "g", changes: [file_change("a", .None, "x")] }, report: "" } },
+        ]
+        append_log("/h/runs/1.jsonl", trace, 0)
+        let back = read_log("/h/runs/1.jsonl")
+        assert back.len() == 2 && back[1].ms == 9
+        let runs = list_runs("/h")
+        assert runs.len() == 1 && runs[0].title == "say \"hi\" [REDACTED]"
+    }
+}
+
+test "skills come from their front matter" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/skills/tdd")?
+        std.sys.write_text("/h/skills/tdd/SKILL.md", "---\nname: tdd\ndescription: \"test first\"\n---\nbody")?
+        let site = Site { workdir: "/w", user_home: "/u", home: "/h" }
+        let s = find_skills(site)
+        assert s.len() == 1 && s[0].about == "test first"
+        assert load_skill(s, "tdd").output.ends_with("body")
+        assert !install_skill(site, "../x", "y").ok
+    }
+}

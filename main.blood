@@ -1,0 +1,39 @@
+/// `hemo`: Hemogoblin, a terminal coding agent.
+namespace hemo
+
+fn run_plain(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { BadOption } {
+    provide { Hub.Plain, Llm.Curl } {
+        let s = open_session(o)?
+        if o.doctor { return if doctor(s) { 0 } else { 1 } }
+        let task = std.text.join(o.task, " ")
+        if task.trim().is_empty() { fail BadOption { message: "give a task, or run without --print for the interface" } }
+        if s.locked() { fail BadOption { message: "${if s.ep.name.is_empty() { "no provider" } else { "no key for ${s.ep.name}" }}: run hemo and use /login, or set a key such as OPENAI_API_KEY" } }
+        if s.model.is_empty() { s.model = pick_model(s)? }
+        s.turn(task, o.team)
+        if s.turns[0].status == "done" { 0 } else { 1 }
+    }
+}
+
+/// The only model a server has, or a request to choose.
+fn pick_model(s: Session) -> str needs { Llm } fails { BadOption } {
+    let names = fetch_models(s.ep) catch { LlmError { message, .. } => fail BadOption { message: "${s.ep.name}: $message" } }
+    if names.len() == 1 { return names[0].clone() }
+    fail BadOption { message: "choose a model with --model: ${std.text.join(names, ", ")}" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        try {
+            let o = cli.parse<Options>(std.os.args())?
+            let _ = parse_risk(o.ask_at)?
+            let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+            if o.print || o.doctor || !tty { run_plain(o)? } else { run_ui(o)? }
+        } catch {
+            BadOption { message } => {
+                std.sys.Stdio.eprintln("hemo: $message")
+                2
+            }
+            u => cli.report(u),
+        }
+    }
+}

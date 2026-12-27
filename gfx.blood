@@ -1,0 +1,320 @@
+/// Terminal graphics: a half-block pixel buffer (two pixels a cell) and braille plots (2 x 4 dots a
+/// cell). Everything is a pure function of time and data, so it draws the same in a test.
+namespace hemo
+
+pub const BG: u32 = 0x0D0709
+pub const PANEL: u32 = 0x150B0E
+pub const RAISED: u32 = 0x241217
+pub const EDGE: u32 = 0x4A2028
+pub const BLOOD: u32 = 0xFF2D46
+pub const DEEP: u32 = 0x8A1020
+pub const BONE: u32 = 0xEADFDF
+pub const DIM: u32 = 0x9A7C80
+pub const FAINT: u32 = 0x64484D
+pub const GREEN: u32 = 0x7DDC9A
+pub const AMBER: u32 = 0xF2B25C
+pub const STEEL: u32 = 0x8FB4D9
+
+pub fn ink(rgb: u32) -> tui.Color { tui.Color.hex(rgb) }
+
+/// `a` to `b` as `t` goes from 0 to 1.
+pub fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let k = std.num.clamp(t, 0.0, 1.0)
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let x = ((a >> shift) & 255).to_f64()
+        let y = ((b >> shift) & 255).to_f64()
+        out |= (x + (y - x) * k + 0.5).to_u32() << shift
+    }
+    out
+}
+
+fn sin(x: f64) -> f64 { std.f64.sin(x) }
+
+fn hash(n: u64) -> u64 { std.rand.splitmix_mix(n + 0x9E37) }
+
+pub struct Pixels {
+    pub w: u64
+    pub h: u64
+    pub px: Vec<u32>
+}
+
+pub fn Pixels.new(w: u64, h: u64, fill: u32) -> Pixels { Pixels { w, h, px: Vec.filled<u32>(w * h, fill) } }
+
+pub fn Pixels.set(mut p: Pixels, x: u64, y: u64, c: u32) {
+    if x < p.w && y < p.h { p.px[y * p.w + x] = c }
+}
+
+pub fn Pixels.at(p: Pixels, x: u64, y: u64) -> u32 { p.px[y * p.w + x] }
+
+/// One row of cells for every two rows of pixels; equal neighbours share a span.
+pub fn Pixels.draw<M>(p: Pixels, mut v: tui.View<M>) {
+    for row in 0..(p.h / 2) {
+        v.rich(tui.TextOptions { width: .Fixed(p.w.to_u16()), height: .Fixed(1) }) { mut v =>
+            let x: u64 = 0
+            while x < p.w {
+                let top = p.at(x, row * 2)
+                let low = p.at(x, row * 2 + 1)
+                let run = ""
+                while x < p.w && p.at(x, row * 2) == top && p.at(x, row * 2 + 1) == low {
+                    run.push(if top == low { " " } else { "▀" })
+                    x += 1
+                }
+                v.span(run, tui.Style { foreground: ink(top), background: ink(low) })
+            }
+        }
+    }
+}
+
+/// H E M O, five by seven.
+const GLYPHS: [[u8; 7]; 4] = [
+    [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+    [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+    [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+    [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+]
+
+/// The goblin. `R` skin, `D` shade, `Y` eye, `K` hollow, `W` fang.
+const GOBLIN: [str; 14] = [
+    "......RRRRRRRR......",
+    "R....RRRRRRRRRR....R",
+    "RR..RRRRRRRRRRRR..RR",
+    "RRR.RRRRRRRRRRRR.RRR",
+    "DRRRRDDRRRRRRDDRRRRD",
+    ".DRRRYYDRRRRDYYRRRD.",
+    "..DRRYKYRRRRYKYRRD..",
+    "...DRRRRRDDRRRRRD...",
+    "....RRRRRDDRRRRR....",
+    "....RKKKKKKKKKKR....",
+    "....RKWKKKKKKWKR....",
+    "....RRWRRRRRRWRR....",
+    ".....RRRRRRRRRR.....",
+    "......RRRRRRRR......",
+]
+const GOBLIN_W: u64 = 20
+const WORD_W: u64 = 49
+const ART_H: u64 = 14
+
+/// How wide the art is in `room` pixels: goblin and word, the word alone, or nothing.
+pub fn art_width(room: u64) -> u64 {
+    if room >= GOBLIN_W + 5 + WORD_W { GOBLIN_W + 5 + WORD_W } else if room >= WORD_W { WORD_W } else { 0 }
+}
+
+/// Which part of the art covers a pixel, `.` for none.
+fn art(x: u64, y: u64, wide: u64) -> u8 {
+    if x >= wide || y >= ART_H { return '.' }
+    let start: u64 = if wide > WORD_W { GOBLIN_W + 5 } else { 0 }
+    if x < start { return if x < GOBLIN_W { GOBLIN[y].byte(x) } else { '.' } }
+    let letter = (x - start) / 13
+    let col = ((x - start) % 13) / 2
+    if letter > 3 || col > 4 { return '.' }
+    if (GLYPHS[letter][y / 2] >> (4 - col).to_u8()) & 1 == 1 { 'R' } else { '.' }
+}
+
+/// The banner: the goblin and its name over slow embers, dripping into a pool.
+pub fn banner(w: u64, h: u64, t: u64) -> Pixels {
+    let p = Pixels.new(w, h, BG)
+    let s = t.to_f64() / 1000.0
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x.to_f64()
+            let fy = y.to_f64()
+            let n = sin(fx * 0.11 + s * 1.1) + sin(fy * 0.31 - s * 0.9) + sin((fx + fy) * 0.07 + s * 0.7)
+            p.set(x, y, mix(BG, 0x34090F, (n + 0.6) / 3.6))
+        }
+    }
+    let wide = art_width(w)
+    let left = (w - wide) / 2
+    let top: u64 = 2
+    // The eyes shut for a moment every few seconds.
+    let asleep = t % 4300 < 170
+    for y in 0..ART_H {
+        for x in 0..wide {
+            let part = art(x, y, wide)
+            if part == '.' { continue }
+            let glint = sin(x.to_f64() * 0.16 - s * 2.2 + y.to_f64() * 0.2)
+            let skin = mix(0xFF5A66, 0xB4061E, y.to_f64() / ART_H.to_f64())
+            let color = match part {
+                'D' => 0x7A0616,
+                'K' => 0x24040A,
+                'W' => 0xFFE9E4,
+                'Y' => if asleep { 0x7A0616 } else { 0xFFD23F },
+                _ => if glint > 0.93 { mix(skin, 0xFFD9DC, (glint - 0.93) * 10.0) } else { skin },
+            }
+            p.set(left + x, top + y, color)
+        }
+    }
+    let floor = h - 2
+    for x in 0..wide {
+        let k = hash(x)
+        if k % 3 != 0 { continue }
+        let foot: u64 = 0
+        for y in 0..ART_H { if art(x, y, wide) != '.' { foot = y + 1 } }
+        if foot < ART_H { continue }
+        let period = 3200 + k % 4200
+        let phase = ((t + k % 9000) % period).to_f64() / period.to_f64()
+        let reach = 2.0 + (k % 5).to_f64()
+        let len = reach * std.num.min(phase * 1.7, 1.0) * (if phase > 0.9 { (1.0 - phase) * 10.0 } else { 1.0 })
+        for d in 0..len.to_u64() {
+            if top + foot + d < floor { p.set(left + x, top + foot + d, mix(0xC0081F, 0x7A0616, d.to_f64() / 7.0)) }
+        }
+        if phase > 0.62 {
+            let fall = (phase - 0.62) * period.to_f64() / 1000.0
+            let y = top.to_f64() + foot.to_f64() + reach + fall * fall * 14.0
+            if y < floor.to_f64() { p.set(left + x, y.to_u64(), 0xE01630) }
+        }
+    }
+    for x in 0..w {
+        let swell = sin(x.to_f64() * 0.21 + s * 1.7) + sin(x.to_f64() * 0.09 - s * 1.1)
+        if swell > 0.4 { p.set(x, floor - 1, 0x9E0A1E) }
+        p.set(x, floor, mix(0xB40C22, 0x7A0818, (swell + 2.0) / 4.0))
+        p.set(x, floor + 1, 0x5A0612)
+    }
+    p
+}
+
+const EIGHTHS: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+const SIDEWAYS: [str; 9] = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"]
+
+/// A one-row wave, livelier while the agent works.
+pub fn wave<M>(mut v: tui.View<M>, w: u64, t: u64, busy: bool, bg: u32) {
+    let s = t.to_f64() / 1000.0 * (if busy { 3.4 } else { 0.9 })
+    for x in 0..w {
+        let fx = x.to_f64()
+        let n = (sin(fx * 0.45 - s) + sin(fx * 0.19 + s * 0.7) + 2.0) / 4.0
+        let level = 1 + (n * (if busy { 7.0 } else { 3.0 })).to_u64()
+        v.span(EIGHTHS[std.num.min(level, 8)], tui.Style { foreground: ink(mix(DEEP, BLOOD, n)), background: ink(bg) })
+    }
+}
+
+/// A bar `w` cells long, filled to an eighth of a cell.
+pub fn meter<M>(mut v: tui.View<M>, w: u64, part: f64, color: u32) {
+    let eighths = (std.num.clamp(part, 0.0, 1.0) * (w * 8).to_f64() + 0.5).to_u64()
+    for i in 0..w {
+        let fill = std.num.min(if eighths > i * 8 { eighths - i * 8 } else { 0 }, 8)
+        v.span(SIDEWAYS[fill], tui.Style { foreground: ink(color), background: ink(RAISED) })
+    }
+}
+
+/// Braille dots with one colour a cell.
+pub struct Dots {
+    pub cols: u64
+    pub rows: u64
+    pub mask: Vec<u8>
+    pub color: Vec<u32>
+}
+
+pub fn Dots.new(cols: u64, rows: u64) -> Dots {
+    Dots { cols, rows, mask: Vec.filled<u8>(cols * rows, 0), color: Vec.filled<u32>(cols * rows, BLOOD) }
+}
+
+pub fn Dots.dot(mut d: Dots, x: u64, y: u64, color: u32) {
+    if x >= d.cols * 2 || y >= d.rows * 4 { return }
+    let at = (y / 4) * d.cols + x / 2
+    d.mask[at] |= 1u8 << ((y % 4) * 2 + x % 2).to_u8()
+    d.color[at] = color
+}
+
+pub fn Dots.draw<M>(d: Dots, mut v: tui.View<M>, bg: u32) {
+    for row in 0..d.rows {
+        v.rich(tui.TextOptions { width: .Fixed(d.cols.to_u16()), height: .Fixed(1), background: ink(bg) }) { mut v =>
+            for col in 0..d.cols {
+                let at = row * d.cols + col
+                let ch = std.text.from_scalar(terminal.braille_char(d.mask[at]))
+                v.span(if d.mask[at] == 0 { " " } else { ch }, tui.Style { foreground: ink(d.color[at]) })
+            }
+        }
+    }
+}
+
+/// A heart monitor: a head sweeps right and what it drew fades behind it.
+pub struct Pulse {
+    pub samples: Vec<f64>
+    pub head: u64 = 0
+    pub phase: f64 = 0.0
+    pub at_ms: u64 = 0
+}
+
+const COLUMN_MS: u64 = 28
+
+pub fn Pulse.new(columns: u64) -> Pulse { Pulse { samples: Vec.filled<f64>(columns, 0.0) } }
+
+fn bump(p: f64, at: f64, wide: f64, tall: f64) -> f64 {
+    let d = (p - at) / wide
+    if d > -1.0 && d < 1.0 { tall * (1.0 - d * d) } else { 0.0 }
+}
+
+/// One beat: a small rise, the spike and its dip, then a slower rise.
+fn beat(p: f64) -> f64 {
+    bump(p, 0.16, 0.07, 0.16) + bump(p, 0.31, 0.025, -0.18) + bump(p, 0.36, 0.035, 1.0) + bump(p, 0.42, 0.03, -0.38) + bump(p, 0.62, 0.10, 0.26)
+}
+
+/// The dot row for a sample, on a plot `height` dots tall.
+fn dot_row(s: f64, height: f64) -> u64 { std.num.clamp(height * 0.68 - s * height * 0.66 + 0.5, 0.0, height).to_u64() }
+
+/// Moves on to `now`. Calling it again with the same time changes nothing, which `draw` needs.
+pub fn Pulse.advance(mut p: Pulse, now: u64, beats_per_second: f64) {
+    if p.at_ms == 0 || now > p.at_ms + 4000 { p.at_ms = now }
+    while p.at_ms + COLUMN_MS <= now {
+        p.at_ms += COLUMN_MS
+        p.phase += beats_per_second * COLUMN_MS.to_f64() / 1000.0
+        while p.phase >= 1.0 { p.phase -= 1.0 }
+        p.samples[p.head] = if beats_per_second <= 0.0 { 0.0 } else { beat(p.phase) }
+        p.head = (p.head + 1) % p.samples.len()
+    }
+}
+
+pub fn Pulse.draw<M>(p: Pulse, mut v: tui.View<M>, rows: u64, color: u32, bg: u32) {
+    let n = p.samples.len()
+    let d = Dots.new(n / 2, rows)
+    let height = (rows * 4 - 1).to_f64()
+    for x in 0..n {
+        let age = (p.head + n - 1 - x) % n
+        if age > n - 5 { continue }
+        let shade = mix(color, bg, age.to_f64() / n.to_f64() * 0.95)
+        let y = dot_row(p.samples[x], height)
+        let from = if x > 0 && age < n - 6 { dot_row(p.samples[x - 1], height) } else { y }
+        for k in std.num.min(y, from)..=std.num.max(y, from) { d.dot(x, k, shade) }
+    }
+    d.draw(mut v, bg)
+}
+
+/// Filled area under the newest values, right aligned.
+pub fn area<M>(mut v: tui.View<M>, values: Vec<u64>, cols: u64, rows: u64, ceiling: u64, bg: u32) {
+    let d = Dots.new(cols, rows)
+    let wide = cols * 2
+    let tall = rows * 4
+    let top = std.num.max(ceiling, 1)
+    let from = if values.len() > wide { values.len() - wide } else { 0 }
+    let shown = values.len() - from
+    for i in 0..shown {
+        let dots = std.num.min((values[from + i] * tall + top - 1) / top, tall)
+        for k in 0..dots { d.dot(wide - shown + i, tall - 1 - k, mix(DEEP, BLOOD, (k + 1).to_f64() / tall.to_f64())) }
+    }
+    d.draw(mut v, bg)
+}
+
+test "colours blend and pixels stay in bounds" {
+    assert mix(0x000000, 0xFFFFFF, 0.0) == 0 && mix(0x000000, 0xFFFFFF, 1.0) == 0xFFFFFF
+    for t in [0u64, 777u64, 123456u64] {
+        let p = banner(76, 24, t)
+        assert p.px.len() == 76 * 24
+        // The goblin's crown and the last letter are drawn whatever the time.
+        assert p.at(1 + 10, 2) != BG && art(10, 0, 74) == 'R' && art(73, 6, 74) == 'R'
+    }
+    for row in GOBLIN { assert row.len() == GOBLIN_W }
+    for w in [10u64, 49u64, 60u64, 74u64, 75u64] { let _ = banner(w, 20, 5) }
+}
+
+test "the pulse only moves with time" {
+    let p = Pulse.new(60)
+    p.advance(1000, 1.0)
+    p.advance(2000, 1.0)
+    let head = p.head
+    p.advance(2000, 1.0)
+    assert p.head == head && head == 35
+    let peak = 0.0
+    for s in p.samples { if s > peak { peak = s } }
+    assert peak > 0.6
+    p.advance(9_000_000, 0.0)
+}

@@ -1,0 +1,763 @@
+/// Draws a [[Ui]]. Safe to call several times for one frame.
+namespace hemo
+
+const SIDE: u64 = 34
+
+fn style(fg: u32, bg: u32) -> tui.Style { tui.Style { foreground: ink(fg), background: ink(bg) } }
+fn strong(fg: u32, bg: u32) -> tui.Style { tui.Style { foreground: ink(fg), background: ink(bg), bold: true } }
+fn row_of(w: u64, bg: u32) -> tui.TextOptions { tui.TextOptions { width: .Fixed(w.to_u16()), height: .Fixed(1), background: ink(bg) } }
+
+/// At most `cols` cells of `s`.
+fn fit(s: str, cols: u64) -> str { ui.tokens.fit(s, cols, .Right) }
+
+// ---- transcript blocks ----
+
+fn status_mark(running: bool, ok: bool) -> (str, u32) { if running { ("●", AMBER) } else if ok { ("✓", GREEN) } else { ("✗", BLOOD) } }
+
+fn tool_color(name: str) -> u32 {
+    match name {
+        "write_file" | "edit_file" | "install_skill" => BLOOD,
+        "run_bash" => AMBER,
+        "web_fetch" | "ask_user" => STEEL,
+        _ => BONE,
+    }
+}
+
+/// A role's JSON reply as the sentences a person wants from it.
+fn role_reply(text: str, width: u64) -> Option<Vec<Line>> {
+    if !text.trim().starts_with("{") { return .None }
+    let v = reply_json(text)
+    if !v.is_object() { return .Some([line_of("…", Pen { fg: FAINT })]) }
+    let out: Vec<Line> = []
+    for key in ["summary", "clearance", "decision", "verdict", "justification"] {
+        let t = json_text(v, key)
+        if t.is_empty() { continue }
+        out.append_move(wrap([seg("$key ", Pen { fg: FAINT }), seg(t, Pen {})], width, seg("", Pen {}), seg("  ", Pen {}), BG))
+    }
+    for key in ["steps", "requiredChanges", "requiredAdditions", "vulnerabilities"] {
+        if v.get_view(key) is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(item) = list.at_view(i) else { continue }
+                let t = item.as_str() ?? json_text(item, if key == "steps" { "action" } else { "description" })
+                out.append_move(wrap([seg(t, Pen {})], width, seg("• ", Pen { fg: BLOOD }), seg("  ", Pen {}), BG))
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn receipt_lines(d: Digest, report: str, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let bg = PANEL
+    let good = d.status == "done"
+    let bar = Seg { text: "┃ ", pen: Pen { fg: if good { GREEN } else { BLOOD }, bg } }
+    let dim = Pen { fg: DIM, bg }
+    let head: Vec<Seg> = [
+        seg(if good { "✓ " } else { "✗ " }, Pen { fg: if good { GREEN } else { BLOOD }, bg, bold: true }),
+        seg("${d.status} · ${fmt_ms(d.ms)} · ${d.steps} steps · ${fmt_tokens(d.usage.prompt)}↑ ${fmt_tokens(d.usage.completion)}↓", Pen { bg, bold: true }),
+    ]
+    out.append_move(wrap(head, width, bar, bar, bg))
+    for c in d.changes {
+        let segs: Vec<Seg> = [seg("file   ", dim), seg("${c.path} ", Pen { bg }), seg("+${c.added} ", Pen { fg: GREEN, bg }), seg("-${c.removed}", Pen { fg: BLOOD, bg }), seg(if c.deleted { " deleted" } else if c.before is .None { " new" } else { "" }, dim)]
+        out.append_move(wrap(segs, width, bar, bar, bg))
+    }
+    for c in d.commands {
+        let segs: Vec<Seg> = [seg("ran    ", dim), seg(if c.ok { "✓ " } else { "✗ " }, Pen { fg: if c.ok { GREEN } else { BLOOD }, bg }), seg(clean(clip(c.command.replace("\n", " ⏎ "), 200)), Pen { bg })]
+        out.append_move(wrap(segs, width, bar, bar, bg))
+    }
+    for a in d.assumptions { out.append_move(wrap([seg("assume ", dim), seg(clean(a), Pen { fg: AMBER, bg })], width, bar, bar, bg)) }
+    if !report.is_empty() { out.append_move(wrap([seg("report /report opens it", dim)], width, bar, bar, bg)) }
+    out
+}
+
+/// Lays a block out for `width` cells.
+pub fn block_lines(k: Kind, open: bool, width: u64, quiet: bool) -> Vec<Line> {
+    let out: Vec<Line> = [Line {}]
+    match k {
+        .User(text) => {
+            let pen = Pen { bg: RAISED, bold: true }
+            let first = Seg { text: " › ", pen: Pen { fg: BLOOD, bg: RAISED, bold: true } }
+            let rest = Seg { text: "   ", pen }
+            let n: u64 = 0
+            for l in text.split("\n") { out.append_move(wrap([seg(l, pen)], width, if n == 0 { first.clone() } else { rest.clone() }, rest, RAISED)); n += 1 }
+        }
+        .Agent(text) => match role_reply(text, width) {
+            .Some(lines) => for l in lines { out.push(l.clone()) },
+            .None => out.append_move(markdown(text, width)),
+        },
+        .Think(text) => {
+            if quiet { return [] }
+            let bar = Seg { text: "┊ ", pen: Pen { fg: EDGE } }
+            for l in text.trim().split("\n") { out.append_move(wrap([seg(l, Pen { fg: DIM, italic: true })], width, bar, bar, BG)) }
+        }
+        .Role(name) => {
+            let title = " $name "
+            let tail = if width > text_width(title) + 4 { width - text_width(title) - 4 } else { 0 }
+            out.push(Line { segs: [seg("━━━━", Pen { fg: DEEP }), seg(title, Pen { fg: BLOOD, bold: true }), seg("━".repeat(tail), Pen { fg: DEEP })] })
+        }
+        .Note { level, text } => {
+            let (mark, fg) = match level { .Info => ("· ", DIM), .Good => ("✓ ", GREEN), .Warn => ("▲ ", AMBER), .Bad => ("✗ ", BLOOD) }
+            let n: u64 = 0
+            for l in text.split("\n") {
+                let body: Vec<Seg> = [seg(l, Pen { fg: if level == .Info { DIM } else { BONE } })]
+                let edge = seg(if n == 0 { mark } else { "  " }, Pen { fg })
+                // Tables keep their spaces; only what is too long wraps, at words.
+                out.append_move(if text_width(l) + 2 <= width { wrap_code(body, width, edge) } else { wrap(body, width, edge, seg("  ", Pen {}), BG) })
+                n += 1
+            }
+        }
+        .Tool { name, target, running, ok, ms, added, removed, output, diff, .. } => {
+            let (mark, fg) = status_mark(running, ok)
+            let tail = ""
+            if !running { tail = "  ${fmt_ms(ms)}" }
+            let edits = added + removed > 0
+            let counts = if edits { "  +$added -$removed" } else { "" }
+            let room = width.saturating_sub(text_width(name) + text_width(tail) + text_width(counts) + 6)
+            let head = Line { segs: [seg("$mark ", Pen { fg, bold: true }), seg(name, Pen { fg: tool_color(name), bold: true }), seg("  ${fit(target, room)}", Pen {})] }
+            if edits { head.segs.push(seg("  +$added", Pen { fg: GREEN })); head.segs.push(seg(" -$removed", Pen { fg: BLOOD })) }
+            head.segs.push(seg(tail, Pen { fg: FAINT }))
+            out.push(head)
+            if !diff.is_empty() {
+                let lines = diff_view(diff, width)
+                let most: u64 = if open { 400 } else { 14 }
+                for i in 0..std.num.min(lines.len(), most) { out.push(lines[i].clone()) }
+                if lines.len() > most { out.push(line_of("  … ${lines.len() - most} more lines · Ctrl-O", Pen { fg: FAINT })) }
+            }
+            if !output.is_empty() && (diff.is_empty() || !ok || open) {
+                let lines = output.trim().split("\n")
+                // Long output is worth its end: that is where errors are.
+                let most: u64 = if open { 400 } else if ok { 4 } else { 8 }
+                let from = if lines.len() > most { lines.len() - most } else { 0 }
+                if from > 0 { out.push(line_of("  │ … $from earlier lines · Ctrl-O", Pen { fg: FAINT })) }
+                for i in from..lines.len() { out.append_move(wrap_code([seg(lines[i], Pen { fg: DIM })], width, seg("  │ ", Pen { fg: EDGE }))) }
+            }
+        }
+        .Receipt { digest, report } => out.append_move(receipt_lines(digest, report, width)),
+    }
+    out
+}
+
+fn Ui.lay_out(mut u: Ui, width: u64) -> u64 {
+    let quiet = u.quiet
+    let total: u64 = 0
+    for b in mut u.blocks {
+        if b.width != width {
+            b.lines = block_lines(b.kind, b.open, width, quiet)
+            b.width = width
+        }
+        total += b.lines.len()
+    }
+    total
+}
+
+fn draw_line(mut v: tui.View<Msg>, l: Line, w: u64) {
+    v.rich(row_of(w, l.fill)) { mut v =>
+        for s in l.segs {
+            v.span(s.text, tui.Style { foreground: ink(s.pen.fg), background: ink(s.pen.bg), bold: s.pen.bold, dim: s.pen.dim, italic: s.pen.italic })
+        }
+        // An empty row still needs one span to take its height.
+        if l.segs.len() == 0 { v.span(" ", tui.Style {}) }
+    }
+}
+
+fn transcript(mut u: Ui, mut v: tui.View<Msg>, w: u64, h: u64) {
+    let inner = w - 3
+    let total = u.lay_out(inner)
+    let furthest = total.saturating_sub(h)
+    if u.scroll > furthest { u.scroll = furthest }
+    let first = furthest - u.scroll
+    v.row(tui.Box { width: .Fixed(w.to_u16()), height: .Fixed(h.to_u16()) }) { mut v =>
+        v.spacer(.Fixed(1), .Fixed(1))
+        v.col(tui.Box { width: .Fixed(inner.to_u16()), height: .Fixed(h.to_u16()) }) { mut v =>
+            let at: u64 = 0
+            for i in 0..u.blocks.len() {
+                let b: view Block = u.blocks[i]
+                let n = b.lines.len()
+                if at + n > first && at < first + h {
+                    for k in 0..n {
+                        if at + k < first || at + k >= first + h { continue }
+                        draw_line(mut v, b.lines[k], inner)
+                        if k == 1 && b.kind is .Tool { .. } { v.on_click(.Toggle(i)) }
+                    }
+                }
+                at += n
+            }
+        }
+        v.spacer(.Fixed(1), .Fixed(1))
+        v.col(tui.Box { width: .Fixed(1), height: .Fixed(h.to_u16()) }) { mut v =>
+            if total > h && h > 0 {
+                let size = std.num.max(h * h / total, 1)
+                let top = (h - size) * first / std.num.max(furthest, 1)
+                for y in 0..h {
+                    let on = y >= top && y < top + size
+                    v.text(if on { "┃" } else { "│" }, tui.TextOptions { foreground: ink(if on { DEEP } else { RAISED }) })
+                }
+            }
+        }
+    }
+}
+
+// ---- welcome ----
+
+/// Whether nothing but a few notices has happened, so the welcome screen still fits them.
+fn is_fresh(u: Ui) -> bool {
+    let lines: u64 = 0
+    for b in u.blocks {
+        if b.kind is .Note { text, .. } { lines += text.split("\n").len() } else { return false }
+    }
+    lines <= 6
+}
+
+fn welcome(u: Ui, mut v: tui.View<Msg>, w: u64, h: u64) {
+    let bw = std.num.min(w.saturating_sub(4), 76)
+    let bh: u64 = if h >= 24 { 24 } else { 20 }
+    v.col(tui.Box { width: .Fixed(w.to_u16()), height: .Fixed(h.to_u16()), align: .Center, justify: .Center }) { mut v =>
+        if art_width(bw) > 0 && h >= bh / 2 + 6 {
+            banner(bw, bh, if u.motion { u.now } else { 2600 }).draw(mut v)
+            v.spacer(.Fixed(1), .Fixed(1))
+        }
+        v.text("a coding agent, written in Blood", tui.TextOptions { foreground: ink(DIM), italic: true })
+        v.spacer(.Fixed(1), .Fixed(1))
+        for t in [("type a task", "and press Enter"), ("/", "commands"), ("/login", "connect a model"), ("Esc", "stop")] {
+            v.rich(row_of(44, BG)) { mut v =>
+                v.span("${" ".repeat(14 - text_width(t.0))}${t.0}  ", strong(BLOOD, BG))
+                v.span(t.1, style(DIM, BG))
+            }
+        }
+        let room = std.num.min(w.saturating_sub(4), 76)
+        for b in u.blocks { for l in block_lines(b.kind, false, room, false) { draw_line(mut v, l, room) } }
+    }
+}
+
+// ---- side panel ----
+
+fn heading(mut v: tui.View<Msg>, name: str, right: str) {
+    let w = SIDE - 4
+    v.rich(row_of(w, PANEL)) { mut v =>
+        v.span(name, strong(DEEP_TEXT, PANEL))
+        let gap = w.saturating_sub(text_width(name) + text_width(right))
+        v.span(" ".repeat(gap), style(DIM, PANEL))
+        v.span(right, style(DIM, PANEL))
+    }
+}
+
+const DEEP_TEXT: u32 = 0xD0586A
+
+/// Tool calls as a chain of beads, newest last.
+fn beads(u: Ui, mut v: tui.View<Msg>) {
+    let per = (SIDE - 4) / 2
+    let n = u.rows.len()
+    let from = if n > per * 2 { n - per * 2 } else { 0 }
+    let i = from
+    while i < n {
+        let end = std.num.min(i + per, n)
+        v.rich(row_of(SIDE - 4, PANEL)) { mut v =>
+            for k in i..end {
+                let r: view Row = u.rows[k]
+                let color = if r.running { mix(AMBER, 0xFFFFFF, (sin(u.now.to_f64() / 160.0) + 1.0) / 2.5) } else if r.ok { tool_color(r.name) } else { BLOOD }
+                v.span(if r.running { "◉" } else if r.ok { "●" } else { "✗" }, strong(color, PANEL))
+                v.span(if k + 1 < n { "─" } else { " " }, style(EDGE, PANEL))
+            }
+        }
+        i = end
+    }
+}
+
+/// The last calls with bars as long as they took.
+fn timeline(u: Ui, mut v: tui.View<Msg>, most: u64) {
+    let n = u.rows.len()
+    let from = if n > most { n - most } else { 0 }
+    let longest: u64 = 1
+    for i in from..n { longest = std.num.max(longest, took(u, u.rows[i])) }
+    for i in from..n {
+        let r: view Row = u.rows[i]
+        let ms = took(u, r)
+        v.rich(row_of(SIDE - 4, PANEL)) { mut v =>
+            v.span("${fit(r.name, 12)}${" ".repeat(13u64.saturating_sub(text_width(r.name)))}", style(if r.ok { DIM } else { BLOOD }, PANEL))
+            meter(mut v, 9, ms.to_f64() / longest.to_f64(), if r.running { AMBER } else if r.ok { DEEP_TEXT } else { BLOOD })
+            let t = fmt_ms(ms)
+            v.span("${" ".repeat(8u64.saturating_sub(text_width(t)))}$t", style(FAINT, PANEL))
+        }
+    }
+}
+
+fn took(u: Ui, r: Row) -> u64 { if r.running { u.now.saturating_sub(r.since) } else { r.ms } }
+
+fn sidebar(mut u: Ui, mut v: tui.View<Msg>, h: u64) {
+    let rate = u.rate()
+    let flat = u.now < u.flat_until
+    // A resting heart is slow; tokens arriving speed it up.
+    let beats = if flat { 0.0 } else if u.running { 1.3 + std.num.min(rate, 120).to_f64() / 60.0 } else { 0.75 }
+    if u.motion { u.pulse.advance(u.now, beats) }
+    let last_prompt = if u.prompts.len() > 0 { u.prompts[u.prompts.len() - 1] } else { 0 }
+    let left = h.saturating_sub(2)
+    v.col(tui.Box { width: .Fixed(SIDE.to_u16()), height: .Fixed(h.to_u16()), background: ink(PANEL), padding: tui.Insets.xy(2, 1), clip: true }) { mut v =>
+        heading(mut v, "PULSE", if flat { "flatline" } else if u.running { "$rate tok/s" } else { "resting" })
+        if u.motion { u.pulse.draw(mut v, 3, if flat { DIM } else { BLOOD }, PANEL); left -= std.num.min(left, 3) }
+        v.spacer(.Fixed(1), .Fixed(1))
+        left -= std.num.min(left, 2)
+        if !u.goal.is_empty() && left > 5 {
+            heading(mut v, "GOAL", "")
+            v.text(fit(u.goal, (SIDE - 4) * 2 - 4), tui.TextOptions { width: .Fixed((SIDE - 4).to_u16()), height: .Fixed(2), wrap: true, foreground: ink(BONE) })
+            v.spacer(.Fixed(1), .Fixed(1))
+            left -= 4
+        }
+        if left > 6 {
+            heading(mut v, "CONTEXT", "${fmt_tokens(last_prompt)} / ${fmt_tokens(u.context)}")
+            v.rich(row_of(SIDE - 4, PANEL)) { mut v => meter(mut v, SIDE - 4, last_prompt.to_f64() / u.context.to_f64(), BLOOD) }
+            left -= 3
+            if u.prompts.len() > 1 && left > 4 {
+                let peak: u64 = 1
+                for p in u.prompts { peak = std.num.max(peak, p) }
+                area(mut v, u.prompts, SIDE - 4, 2, peak, PANEL)
+                left -= 2
+            }
+            v.spacer(.Fixed(1), .Fixed(1))
+        }
+        if u.lanes.len() > 0 && left > u.lanes.len() + 2 {
+            heading(mut v, "TEAM", "")
+            for l in u.lanes {
+                let (mark, fg) = match l.status { .Active => (tui.kit.spinner_glyph(u.now / 90), AMBER), .Done => ("✓", GREEN), .Skipped => ("⊘", FAINT) }
+                v.rich(row_of(SIDE - 4, PANEL)) { mut v =>
+                    v.span("$mark ", strong(fg, PANEL))
+                    v.span("${l.role}${" ".repeat(14u64.saturating_sub(l.role.len()))}", style(if l.status == .Skipped { FAINT } else { BONE }, PANEL))
+                    if l.tokens > 0 { v.span("${fmt_tokens(l.tokens)} tok", style(DIM, PANEL)) }
+                }
+            }
+            v.spacer(.Fixed(1), .Fixed(1))
+            left -= u.lanes.len() + 2
+        }
+        if u.rows.len() > 0 && left > 5 {
+            heading(mut v, "TOOLS", if u.rows.len() == 1 { "1 call" } else { "${u.rows.len()} calls" })
+            beads(u, mut v)
+            timeline(u, mut v, std.num.min(left - 4, 7))
+            v.spacer(.Fixed(1), .Fixed(1))
+            left = left.saturating_sub(std.num.min(u.rows.len(), 7) + 4)
+        }
+        if left > 5 {
+            let files: u64 = 0
+            let sum: u64 = 0
+            for d in u.digests { files += d.changes.len(); sum += d.usage.prompt + d.usage.completion }
+            heading(mut v, "SESSION", "")
+            pair(mut v, "turns", "${u.digests.len()}", BONE)
+            pair(mut v, "files", "$files", BONE)
+            pair(mut v, "tokens", fmt_tokens(sum), BONE)
+            pair(mut v, "models", "${u.model_count()}", BONE)
+            pair(mut v, "sandbox", if u.sandboxed { if u.net { "on, with network" } else { "on" } } else { "OFF" }, if u.sandboxed { GREEN } else { AMBER })
+        }
+    }
+}
+
+fn pair(mut v: tui.View<Msg>, name: str, value: str, fg: u32) {
+    v.rich(row_of(SIDE - 4, PANEL)) { mut v =>
+        v.span("$name${" ".repeat(10u64.saturating_sub(name.len()))}", style(DIM, PANEL))
+        v.span(value, style(fg, PANEL))
+    }
+}
+
+// ---- chrome ----
+
+fn header(u: Ui, mut v: tui.View<Msg>, w: u64) {
+    let place = leaf_name(u.workdir)
+    if !u.branch.is_empty() { place = "$place ⎇ ${u.branch}" }
+    let right = fit(" ${if u.model.is_empty() { "no model" } else { u.model.clone() }} · ${if u.endpoint.is_empty() { "not connected" } else { u.endpoint.clone() }} · $place ", w.saturating_sub(12))
+    let room = w.saturating_sub(6 + text_width(right))
+    v.rich(row_of(w, PANEL)) { mut v =>
+        v.span(" HEMO ", strong(0xFFFFFF, 0xB4061E))
+        wave(mut v, room, if u.motion { u.now } else { 0 }, u.running, PANEL)
+        v.span(right, style(DIM, PANEL))
+    }
+}
+
+fn status(mut u: Ui, mut v: tui.View<Msg>, w: u64) {
+    v.rich(row_of(w, BG)) { mut v =>
+        if u.running {
+            v.span(" ${tui.kit.spinner_glyph(u.now / 90)} ", strong(BLOOD, BG))
+            v.span(if u.replaying { "replaying" } else if u.stop { "clotting" } else { "pumping" }, strong(BONE, BG))
+            v.span(" · step ${u.step} · ${fmt_ms((u.now.saturating_sub(u.started)) / 100 * 100)} · ${fmt_tokens(u.usage.prompt)}↑ ${fmt_tokens(u.usage.completion)}↓", style(DIM, BG))
+            if !u.queued.is_empty() { v.span(" · 1 queued", style(AMBER, BG)) }
+            v.span("   Esc stops", style(FAINT, BG))
+        } else if u.scroll > 0 {
+            v.span(" ↓ ${u.scroll} lines below · Esc", style(AMBER, BG))
+        } else {
+            v.span(" / commands · Shift-Enter new line · Ctrl-B side panel", style(FAINT, BG))
+        }
+    }
+}
+
+fn palette_view(u: Ui, menu: Vec<u64>, mut v: tui.View<Msg>, w: u64, most: u64) {
+    let all = commands()
+    let from = if u.palette_sel >= most { u.palette_sel + 1 - most } else { 0 }
+    v.col(tui.Box { width: .Fixed(w.to_u16()), background: ink(PANEL) }) { mut v =>
+        for i in from..std.num.min(from + most, menu.len()) {
+            let c: view Command = all[menu[i]]
+            let bg = if i == u.palette_sel { 0x5A0F1Cu32 } else { PANEL }
+            v.rich(row_of(w, bg)) { mut v =>
+                let left = "${c.name} ${c.args}"
+                v.span(if i == u.palette_sel { " ▌" } else { "  " }, strong(BLOOD, bg))
+                v.span(c.name, strong(BONE, bg))
+                v.span(" ${c.args}${" ".repeat(26u64.saturating_sub(text_width(left)))}", style(AMBER, bg))
+                v.span(c.about, style(DIM, bg))
+            }
+            v.on_click(.Command(menu[i]))
+        }
+    }
+}
+
+// ---- dialogs ----
+
+fn dialog(mut v: tui.View<Msg>, w: u64, title: str, edge: u32, body: (mut tui.View<Msg>) -> ()) {
+    v.overlay("dialog", tui.Overlay { width: .Fixed(w.to_u16()), background: ink(PANEL), border: .Rounded, border_color: ink(edge), padding: tui.Insets.xy(2, 1), backdrop: true, backdrop_alpha: 150 }) { mut v =>
+        v.text(title, tui.TextOptions { foreground: ink(edge), bold: true })
+        v.spacer(.Fixed(1), .Fixed(1))
+        body(mut v)
+    }
+}
+
+fn choice(mut v: tui.View<Msg>, w: u64, on: bool, text: str, at: u64) {
+    let bg = if on { 0x5A0F1Cu32 } else { PANEL }
+    v.rich(row_of(w, bg)) { mut v =>
+        v.span(if on { "▌ " } else { "  " }, strong(BLOOD, bg))
+        v.span(fit(text, w - 3), if on { strong(0xFFFFFF, bg) } else { style(BONE, bg) })
+    }
+    v.on_click(.Choose(at))
+}
+
+fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    let w = std.num.min(cols.saturating_sub(6), 84)
+    let inner = w - 6
+    let sel = u.sel
+    let modal = std.mem.replace(mut u.modal, .None)
+    match modal {
+        .None => {}
+        .Picker { title, items, .. } => {
+            let shown = filtered(items, u.filter)
+            let most = std.num.clamp(rows.saturating_sub(12), 3, 18)
+            let from = if sel >= most { sel + 1 - most } else { 0 }
+            dialog(mut v, w, title, BLOOD) { mut v =>
+                v.rich(row_of(inner, PANEL)) { mut v =>
+                    v.span("filter ", style(FAINT, PANEL))
+                    v.span("${u.filter}▏", style(BONE, PANEL))
+                }
+                v.spacer(.Fixed(1), .Fixed(1))
+                for i in from..std.num.min(from + most, shown.len()) { choice(mut v, inner, i == sel, items[shown[i]], shown[i]) }
+                if shown.len() == 0 { v.text("nothing matches", tui.TextOptions { foreground: ink(DIM) }) }
+                v.spacer(.Fixed(1), .Fixed(1))
+                v.text("${shown.len()} of ${items.len()} · ↑↓ Enter · Esc", tui.TextOptions { foreground: ink(FAINT) })
+            }
+        }
+        .Approve { name, detail, risk } => {
+            let edge = if risk == .Critical { BLOOD } else { AMBER }
+            dialog(mut v, w, "Allow $name?  ${risk.label()} risk", edge) { mut v =>
+                let lines: Vec<Line> = []
+                for l in detail.split("\n") { lines.append_move(wrap_code(highlight(l, Pen { bg: BG }), inner, seg(" ", Pen { bg: BG }))) }
+                let most = std.num.clamp(rows.saturating_sub(16), 3, 18)
+                for i in 0..std.num.min(lines.len(), most) { draw_line(mut v, lines[i], inner) }
+                if lines.len() > most { v.text("… ${lines.len() - most} more lines", tui.TextOptions { foreground: ink(AMBER) }) }
+                v.spacer(.Fixed(1), .Fixed(1))
+                choice(mut v, inner, sel == 0, "y  allow once", 0)
+                choice(mut v, inner, sel == 1, if risk == .Critical { "a  allow once (critical calls always ask)" } else { "a  allow this exact call for the session" }, 1)
+                choice(mut v, inner, sel == 2, "n  deny", 2)
+            }
+        }
+        .Ask { question, options } => dialog(mut v, w, "The agent asks", STEEL) { mut v =>
+            for l in wrap_plain(question, inner, "", Pen { bg: PANEL }) { draw_line(mut v, l, inner) }
+            v.spacer(.Fixed(1), .Fixed(1))
+            for i in 0..options.len() { choice(mut v, inner, i == sel && u.input.is_empty(), options[i], i) }
+            v.spacer(.Fixed(1), .Fixed(1))
+            v.rich(row_of(inner, RAISED)) { mut v =>
+                v.span(" › ", strong(BLOOD, RAISED))
+                v.span(if u.input.is_empty() { "or type an answer" } else { "${fit(u.input.text(), inner - 5)}▏" }, style(if u.input.is_empty() { FAINT } else { BONE }, RAISED))
+            }
+        },
+        .Prompt { id, title, hint, link, secret } => dialog(mut v, w, title, BLOOD) { mut v =>
+            for l in wrap_plain(hint, inner, "", Pen { fg: DIM, bg: PANEL }) { draw_line(mut v, l, inner) }
+            v.spacer(.Fixed(1), .Fixed(1))
+            v.rich(row_of(inner, RAISED)) { mut v =>
+                v.span(" › ", strong(BLOOD, RAISED))
+                if u.busy {
+                    v.span("${tui.kit.spinner_glyph(u.now / 90)} checking with ${if id == CUSTOM { url_place(u.key_url) } else { id.clone() }}…", style(AMBER, RAISED))
+                } else {
+                    let room = inner - 5
+                    // The end of a long address matters; of a key, only that it arrived.
+                    let shown = if secret { "•".repeat(std.num.min(text_width(u.field), room)) } else { ui.tokens.fit(u.field, room, .Left) }
+                    v.span("$shown▏", style(BONE, RAISED))
+                }
+            }
+            if !u.prompt_error.is_empty() {
+                v.spacer(.Fixed(1), .Fixed(1))
+                for l in wrap_plain(clip(u.prompt_error, 300), inner, "", Pen { fg: 0xFF7A85, bg: PANEL }) { draw_line(mut v, l, inner) }
+            }
+            v.spacer(.Fixed(1), .Fixed(1))
+            v.text(if link.is_empty() { "Enter continues · Esc cancels" } else { fit("Enter continues · Esc cancels · Ctrl-O gets a key at ${url_place(link)}", inner) }, tui.TextOptions { foreground: ink(FAINT) })
+        },
+        .Help => dialog(mut v, w, "Hemogoblin $VERSION", BLOOD) { mut v =>
+            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last tool's output (or click it)"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("PgUp PgDn, wheel", "scroll"), ("↑ ↓", "earlier messages")] {
+                v.rich(row_of(inner, PANEL)) { mut v =>
+                    v.span("${k.0}${" ".repeat(18u64.saturating_sub(text_width(k.0)))}", strong(BLOOD, PANEL))
+                    v.span(fit(k.1, inner.saturating_sub(18)), style(BONE, PANEL))
+                }
+            }
+            if rows > 38 {
+                v.spacer(.Fixed(1), .Fixed(1))
+                for c in commands() {
+                    let left = "${c.name} ${c.args}"
+                    v.rich(row_of(inner, PANEL)) { mut v =>
+                        v.span("$left${" ".repeat(26u64.saturating_sub(text_width(left)))}", style(AMBER, PANEL))
+                        v.span(fit(c.about, inner.saturating_sub(26)), style(DIM, PANEL))
+                    }
+                }
+            }
+        },
+    }
+    u.modal = modal
+}
+
+pub fn draw(mut u: Ui, mut v: tui.View<Msg>) {
+    u.now = std.num.max(v.now() / 1_000_000, 1)
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    if cols < 40 || rows < 12 {
+        v.text("Hemogoblin needs at least 40 x 12 cells", tui.TextOptions { foreground: ink(BLOOD) })
+        return
+    }
+    let side = u.sidebar && cols >= 100
+    let main = if side { cols - SIDE } else { cols }
+    let menu = u.palette()
+    let menu_rows = std.num.min(std.num.min(menu.len(), 8), rows - 9)
+    let typed = std.num.clamp(u.input.line_count(), 1, 6)
+    let body = rows.saturating_sub(1 + menu_rows + 1 + typed + 2)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: ink(BG) }) { mut v =>
+        header(u, mut v, cols)
+        v.row(tui.Box { width: .Fixed(cols.to_u16()), height: .Fixed((rows - 1).to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .Fixed(main.to_u16()), height: .Fixed((rows - 1).to_u16()) }) { mut v =>
+                if is_fresh(u) { welcome(u, mut v, main, body) } else { transcript(mut u, mut v, main, body) }
+                if menu_rows > 0 { palette_view(u, menu, mut v, main, menu_rows) }
+                status(mut u, mut v, main)
+                let edge = if u.running { mix(DEEP, BLOOD, (sin(u.now.to_f64() / 300.0) + 1.0) / 2.0) } else { EDGE }
+                tui.text_input_themed(mut v, "prompt", mut u.input, if u.running { "queue a follow-up" } else { "what should bleed first?" }, tui.TextInputOptions {
+                    foreground: ink(BONE), background: ink(PANEL), border_color: ink(if u.motion { edge } else { EDGE }), placeholder_color: ink(FAINT),
+                    border: .Rounded, width: .Fixed(main.to_u16()), height: .Fixed((typed + 2).to_u16()), padding: tui.Insets.x(1),
+                })
+            }
+            if side { sidebar(mut u, mut v, rows - 1) }
+        }
+        dialogs(mut u, mut v, cols, rows)
+    }
+}
+
+// ---- tests ----
+
+priv fn demo_ui() -> Ui {
+    let u = Ui.new(true)
+    u.event(.Status { locked: false, model: "coder", endpoint: "local", workdir: "/w/app", branch: "main", sandboxed: true, net: false, context: 1000 })
+    u
+}
+
+priv fn draw_app(mut a: tui.TestApp<Msg>, mut u: Ui) { let _ = a.draw { mut v => draw(mut u, mut v) } }
+
+test "the welcome screen, a turn and its receipt all draw" {
+    let u = demo_ui()
+    let a = tui.TestApp.new<Msg>(120, 40)
+    draw_app(mut a, mut u)
+    assert a.contains("HEMO") && a.contains("coder") && a.contains("PULSE") && a.contains("▀")
+    u.event(.TurnStart { task: "fix the bug", team: false })
+    u.event(.Step { current: 1, max: 9 })
+    u.event(.Text("Looking "))
+    u.event(.Text("around"))
+    u.event(.ToolStart { id: "1", name: "edit_file", target: "a.py", args: "" })
+    draw_app(mut a, mut u)
+    assert a.contains("fix the bug") && a.contains("Looking around") && a.contains("pumping")
+    u.event(.ToolDone { id: "1", name: "edit_file", ok: true, output: "wrote", ms: 12, added: 1, removed: 1, diff: "-old()\n+new()\n" })
+    let d = Digest { goal: "fix the bug", status: "done", ms: 1500, steps: 2, changes: [file_change("a.py", .Some("old()"), "new()")] }
+    u.event(.TurnDone { digest: d, report: "/x" })
+    u.event(.Idle)
+    draw_app(mut a, mut u)
+    assert a.contains("new()") && a.contains("+1 -1") && a.contains("done · 1.5s") && a.contains("1 call")
+    assert !u.running && u.digests.len() == 1
+}
+
+test "typing, commands and the approval dialog" {
+    let u = demo_ui()
+    let a = tui.TestApp.new<Msg>(100, 30)
+    for c in "/te".chars() { u.key(c, 0) }
+    draw_app(mut a, mut u)
+    assert a.contains("/team")
+    u.key(terminal.KEY_ENTER, 0)
+    assert u.input.text() == "/team " && u.jobs.len() == 0
+    u.input.clear()
+    for c in "do it".chars() { u.key(c, 0) }
+    u.key(terminal.KEY_ENTER, 0)
+    assert u.jobs.len() == 1 && u.jobs[0] is .Turn { task: "do it", team: false }
+    u.now = 5000
+    u.event(.Approve { name: "run_bash", detail: "sudo rm x", risk: .High })
+    u.key('y', 0)
+    assert u.answers.len() == 0
+    draw_app(mut a, mut u)
+    assert a.contains("Allow run_bash?") && a.contains("sudo rm x")
+    u.now = 9000
+    u.key('n', 0)
+    assert u.answers.len() == 1 && u.answers[0] is .Ruling(.Deny) && u.modal is .None
+}
+
+test "clicking a tool opens its output" {
+    let u = demo_ui()
+    let a = tui.TestApp.new<Msg>(100, 40)
+    let out = ""
+    for i in 0..12u64 { out.push("line$i\n") }
+    u.event(.ToolStart { id: "1", name: "run_bash", target: "seq", args: "" })
+    u.event(.ToolDone { id: "1", name: "run_bash", ok: true, output: out, ms: 1, added: 0, removed: 0, diff: "" })
+    draw_app(mut a, mut u)
+    assert !a.contains("line0") && a.contains("line11")
+    for y in 0..40u64 {
+        if a.row(y).contains("run_bash  seq") {
+            if a.click(5, y.to_u16()) is .Some(i) { on_message(mut u, a.rt.view.msgs[i.to_u64()].clone()) }
+            break
+        }
+    }
+    draw_app(mut a, mut u)
+    assert a.contains("line0")
+}
+
+test "a picker outlives the job that opened it" {
+    let u = demo_ui()
+    u.event(.Catalog { provider: "local", names: ["a", "b", "coder"] })
+    u.submit("/models")
+    u.event(.Idle)
+    assert u.modal is .Picker { .. } && u.sel == 2
+    u.jobs = []
+    u.now = 9000
+    for c in "b".chars() { u.key(c, 0) }
+    u.key(terminal.KEY_ENTER, 0)
+    assert u.jobs[0] is .Model { provider: "local", name: "b", save: false }
+    u.event(.Ask { question: "q", options: [], free: true })
+    u.event(.Idle)
+    assert u.modal is .None
+}
+
+test "every size draws without a trap" {
+    for size in [(40u16, 12u16), (41u16, 13u16), (60u16, 20u16), (99u16, 24u16), (100u16, 14u16), (220u16, 60u16)] {
+        let u = demo_ui()
+        let a = tui.TestApp.new<Msg>(size.0, size.1)
+        draw_app(mut a, mut u)
+        u.event(.TurnStart { task: "a long task that has to wrap somewhere in a narrow window", team: true })
+        for i in 0..40u64 {
+            u.event(.Lane { role: "role${i % 5}", status: .Active, tokens: 0 })
+            u.event(.ToolStart { id: "$i", name: "search_files", target: "a very long target ${"x".repeat(200)}", args: "" })
+            u.event(.ToolDone { id: "$i", name: "search_files", ok: i % 3 != 0, output: "日本語 output\nsecond", ms: i * 40, added: 0, removed: 0, diff: "" })
+            u.event(.Tokens(Usage { prompt: i * 90, completion: 4 }))
+        }
+        draw_app(mut a, mut u)
+        u.event(.Ask { question: "Which one of these?", options: ["left", "right"] , free: true })
+        draw_app(mut a, mut u)
+        u.modal = .Help
+        draw_app(mut a, mut u)
+        u.modal = .Prompt { id: "x", title: "X", hint: "a hint long enough to wrap in a narrow window", link: "https://x.test/keys", secret: true }
+        u.field = "k".repeat(300)
+        u.prompt_error = "refused"
+        draw_app(mut a, mut u)
+        u.busy = true
+        draw_app(mut a, mut u)
+        u.modal = .None
+        u.scroll = 100000
+        draw_app(mut a, mut u)
+        u.input.set_text("/")
+        draw_app(mut a, mut u)
+        assert a.contains("HEMO")
+    }
+}
+
+priv fn type_text(mut u: Ui, s: str) { for c in s.chars() { u.key(c, 0) } }
+
+priv fn rows_for_test() -> Vec<ProviderRow> {
+    [
+        ProviderRow { id: "openai", label: "OpenAI", state: "key in OPENAI_API_KEY", keys_page: "https://k.test", local: false, saved: false },
+        ProviderRow { id: "ollama", label: "Ollama", state: "", keys_page: "", local: true, saved: false },
+    ]
+}
+
+test "a first run leads from no provider to a running task" {
+    let u = Ui.new(false)
+    let a = tui.TestApp.new<Msg>(110, 34)
+    u.event(.Status { locked: true, model: "", endpoint: "", workdir: "/w", branch: "", sandboxed: true, net: false, context: 1000 })
+    u.queued = "fix it"
+    u.event(.Idle)
+    assert u.jobs.len() == 0
+    u.event(.Polled)
+    assert u.jobs[0] is .Providers(false)
+    u.event(.Providers { rows: rows_for_test(), forget: false })
+    draw_app(mut a, mut u)
+    assert a.contains("Connect a provider") && a.contains("OpenAI            key in") && a.contains("Custom endpoint")
+    u.now = 5000
+    u.key(terminal.KEY_ENTER, 0)
+    draw_app(mut a, mut u)
+    assert a.contains("OpenAI · API key") && a.contains("Ctrl-O")
+    u.now = 10_000
+    type_text(mut u, "sekret-key")
+    draw_app(mut a, mut u)
+    assert a.contains("••••••••••▏") && !a.contains("sekret")
+    u.jobs = []
+    u.now = 11_000
+    u.key(terminal.KEY_ENTER, 0)
+    assert u.busy && u.field == "" && u.jobs[0] is .SignIn { provider: "openai", url: "", key: "sekret-key" }
+    u.event(.SignInFailed { error: "refused the key", bad_key: true })
+    draw_app(mut a, mut u)
+    assert a.contains("refused the key") && u.modal is .Prompt { .. }
+    u.event(.SignedIn { provider: "openai", names: ["gpt-a", "gpt-b"], note: "" })
+    assert u.modal is .Picker { what: .Model, .. }
+    u.jobs = []
+    u.now = 20_000
+    u.key(terminal.KEY_ENTER, 0)
+    assert u.jobs[0] is .Model { provider: "openai", name: "gpt-a", save: false }
+    u.event(.Status { locked: false, model: "gpt-a", endpoint: "openai", workdir: "/w", branch: "", sandboxed: true, net: false, context: 1000 })
+    u.jobs = []
+    u.event(.Idle)
+    assert u.jobs[0] is .Turn { task: "fix it", team: false }
+    for h in u.history { assert !h.contains("sekret") }
+}
+
+test "a custom endpoint asks for its address, then its key" {
+    let u = demo_ui()
+    u.now = 1000
+    u.ask_key(CUSTOM)
+    u.now = 5000
+    type_text(mut u, "ftp://x")
+    u.key(terminal.KEY_ENTER, 0)
+    assert !u.prompt_error.is_empty()
+    u.key('u', terminal.MOD_CTRL)
+    type_text(mut u, "localhost:8000")
+    u.key(terminal.KEY_ENTER, 0)
+    u.now = 9000
+    u.key(terminal.KEY_ENTER, 0)
+    assert u.jobs[0] is .SignIn { provider: "custom", url: "http://localhost:8000", key: "" }
+    // A dead address goes back to the first page with what was typed.
+    u.event(.SignInFailed { error: "could not connect", bad_key: false })
+    assert u.modal is .Prompt { secret: false, .. } && u.field == "http://localhost:8000"
+    u.busy = true
+    u.key(terminal.KEY_ESCAPE, 0)
+    assert u.modal is .None && u.stop && u.field == ""
+}
+
+test "model changes are announced between turns only" {
+    let u = demo_ui()
+    u.event(.Catalog { provider: "ollama", names: ["a"] })
+    u.event(.Polled)
+    assert u.blocks.len() == 0
+    u.running = true
+    u.event(.Catalog { provider: "ollama", names: ["b", "c"] })
+    assert u.blocks.len() == 0 && u.news.len() == 1
+    u.event(.Idle)
+    assert u.blocks.len() == 1 && u.news.len() == 0
+    assert u.blocks[0].kind is .Note { text: "⟳ ollama: +2 (b, c) −1 (a)", .. }
+    u.event(.Catalog { provider: "ollama", names: [] })
+    assert u.model_count() == 0
+}
+
+test "an open model list refreshes without moving the highlight" {
+    let u = demo_ui()
+    u.event(.Catalog { provider: "p", names: ["b", "c"] })
+    u.open_models("")
+    u.sel = 1
+    u.event(.Catalog { provider: "p", names: ["a", "b", "c"] })
+    assert u.sel == 2
+}

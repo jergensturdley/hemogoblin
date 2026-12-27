@@ -1,0 +1,662 @@
+/// The interface's state and how events and keys change it. No terminal and no threads here: what it
+/// wants done collects in `jobs`, `answers` and `stop`, which the host loop carries out.
+namespace hemo
+
+pub enum Kind {
+    User { text: str }
+    Agent { text: str }
+    Think { text: str }
+    Tool { id: str, name: str, target: str, running: bool, ok: bool, ms: u64, added: u64, removed: u64, output: str, diff: str }
+    Note { level: Level, text: str }
+    Role { name: str }
+    Receipt { digest: Digest, report: str }
+}
+
+pub struct Block {
+    pub kind: Kind
+    pub open: bool = false
+    /// Laid out for this width; 0 means it must be laid out again.
+    pub width: u64 = 0
+    pub lines: Vec<Line> = []
+}
+
+@derive(Copy, Eq)
+pub enum Pick { Model, Rewind, Replay, Login, Logout }
+
+pub enum Modal {
+    None
+    Picker { what: Pick, title: str, items: Vec<str>, values: Vec<str> }
+    Approve { name: str, detail: str, risk: Risk }
+    Ask { question: str, options: Vec<str> }
+    /// One line of typing. A `secret` is drawn as dots and kept nowhere else.
+    Prompt { id: str, title: str, hint: str, link: str, secret: bool }
+    Help
+}
+
+pub struct Row {
+    pub id: str
+    pub name: str
+    pub running: bool
+    pub ok: bool
+    pub ms: u64
+    pub since: u64
+}
+
+pub struct Lane { pub role: str, pub status: LaneStatus, pub tokens: u64 }
+
+pub enum Msg {
+    Ev(Event)
+    Toggle(u64)
+    Choose(u64)
+    Command(u64)
+}
+
+pub struct Ui {
+    pub blocks: Vec<Block> = []
+    pub input: tui.TextInputState
+    pub modal: Modal = .None
+    /// When the modal opened: keys typed before it could be read are ignored.
+    pub modal_at: u64 = 0
+    pub sel: u64 = 0
+    pub filter: str = ""
+    pub history: Vec<str> = []
+    pub recall: u64 = 0
+    pub palette_sel: u64 = 0
+    /// Lines scrolled up from the newest; 0 follows the output.
+    pub scroll: u64 = 0
+    pub running: bool = false
+    pub replaying: bool = false
+    pub streaming: bool = false
+    pub queued: str = ""
+    pub queued_team: bool = false
+    pub shelves: Vec<Shelf> = []
+    /// The first round of model checks is over.
+    pub settled: bool = false
+    pub news: Vec<str> = []
+    pub want_models: bool = false
+    pub providers: Vec<ProviderRow> = []
+    pub want_key: str = ""
+    pub locked: bool = false
+    pub field: str = ""
+    pub key_url: str = ""
+    pub prompt_error: str = ""
+    /// A key is being checked.
+    pub busy: bool = false
+    pub started: u64 = 0
+    pub now: u64 = 0
+    pub quit_at: u64 = 0
+    pub flat_until: u64 = 0
+    pub step: u64 = 0
+    pub rows: Vec<Row> = []
+    pub lanes: Vec<Lane> = []
+    pub prompts: Vec<u64> = []
+    pub heard: Vec<(u64, u64)> = []
+    pub usage: Usage = Usage {}
+    pub digests: Vec<Digest> = []
+    pub goal: str = ""
+    pub model: str = ""
+    pub endpoint: str = ""
+    pub workdir: str = ""
+    pub branch: str = ""
+    pub sandboxed: bool = false
+    pub net: bool = false
+    pub context: u64 = 120_000
+    pub replay_speed: u64 = 2
+    pub quiet: bool = false
+    pub sidebar: bool = true
+    pub motion: bool = true
+    pub pulse: Pulse
+    pub jobs: Vec<Job> = []
+    pub answers: Vec<Answer> = []
+    pub stop: bool = false
+    pub quit: bool = false
+}
+
+pub struct Command { pub name: str, pub args: str, pub about: str }
+
+pub fn commands() -> Vec<Command> {
+    [
+        Command { name: "/models", args: "", about: "pick a model from every connected provider" },
+        Command { name: "/login", args: "[provider]", about: "connect a provider or custom endpoint" },
+        Command { name: "/logout", args: "", about: "forget a saved key" },
+        Command { name: "/default-model", args: "[model]", about: "save the model for future runs" },
+        Command { name: "/team", args: "<task>", about: "architect, implementer, audit, tests, review" },
+        Command { name: "/rewind", args: "", about: "put files back to before a turn" },
+        Command { name: "/replay", args: "[speed]", about: "play back a recorded run" },
+        Command { name: "/report", args: "", about: "open the last run's HTML report" },
+        Command { name: "/brief", args: "", about: "what this session did, turn by turn" },
+        Command { name: "/usage", args: "", about: "tokens per turn and role" },
+        Command { name: "/last", args: "[n]", about: "show a tool's full output" },
+        Command { name: "/dir", args: "<path>", about: "change the project folder" },
+        Command { name: "/net", args: "on|off", about: "network for sandboxed commands" },
+        Command { name: "/sandbox", args: "", about: "how commands are confined" },
+        Command { name: "/skills", args: "", about: "installed skills" },
+        Command { name: "/quiet", args: "", about: "hide or show the model's reasoning" },
+        Command { name: "/sidebar", args: "", about: "hide or show the side panel" },
+        Command { name: "/motion", args: "", about: "animation on or off" },
+        Command { name: "/new", args: "", about: "forget the conversation, keep the files" },
+        Command { name: "/clear", args: "", about: "clear the screen" },
+        Command { name: "/help", args: "", about: "keys and commands" },
+        Command { name: "/quit", args: "", about: "leave" },
+    ]
+}
+
+pub fn Ui.new(motion: bool) -> Ui { Ui { input: tui.TextInputState.multiline(), motion, pulse: Pulse.new(60) } }
+
+fn Ui.push(mut u: Ui, move kind: Kind) { u.blocks.push(Block { kind: move kind }) }
+
+pub fn Ui.note(mut u: Ui, level: Level, text: str) { u.push(.Note { level, text: clean(text) }) }
+
+fn Ui.open_modal(mut u: Ui, move m: Modal, sel: u64) {
+    u.modal = move m
+    u.modal_at = u.now
+    u.sel = sel
+    u.filter = ""
+}
+
+// ---- events from the worker ----
+
+pub fn Ui.event(mut u: Ui, move e: Event) {
+    match e {
+        .TurnStart { task, team } => {
+            u.push(.User(clean(task)))
+            u.goal = clean(task).replace("\n", " ")
+            u.running = true
+            u.streaming = false
+            u.started = u.now
+            u.step = 0
+            u.usage = Usage {}
+            u.rows = []
+            u.lanes = []
+            u.scroll = 0
+            let _ = team
+        }
+        .Step { current, .. } => { u.step = current; u.streaming = false }
+        .Text(text) => u.hear(clean(text), false),
+        .Think(text) => u.hear(clean(text), true),
+        .ToolStart { id, name, target, .. } => {
+            u.streaming = false
+            u.rows.push(Row { id: id.clone(), name: name.clone(), running: true, ok: true, ms: 0, since: u.now })
+            u.push(.Tool { id: id.clone(), name: clean(name), target: clean(target), running: true, ok: true, ms: 0, added: 0, removed: 0, output: "", diff: "" })
+        }
+        .ToolDone { id, name, ok, output, ms, added, removed, diff } => u.tool_done(id, name, ok, output, ms, added, removed, diff),
+        .Tokens(usage) => {
+            u.usage.prompt += usage.prompt
+            u.usage.completion += usage.completion
+            u.prompts.push(usage.prompt)
+        }
+        .Note { level, text } => { u.streaming = false; u.note(level, text) }
+        .Lane { role, status, tokens } => u.lane(role, status, tokens),
+        .Sandbox { .. } => {}
+        .Ask { question, options, .. } => {
+            let shown: Vec<str> = []
+            for o in options { shown.push(clean(o)) }
+            u.open_modal(.Ask { question: clean(question), options: shown }, 0)
+        }
+        .Approve { name, detail, risk } => u.open_modal(.Approve { name: clean(name), detail: clean(detail), risk }, if risk == .Critical { 2 } else { 0 }),
+        .Catalog { provider, names } => u.on_catalog(provider, names),
+        .Polled => u.on_polled(),
+        .Providers { rows, forget } => u.on_providers(rows, forget),
+        .SignedIn { provider, names, note } => u.on_signed_in(provider, names, note),
+        .SignInFailed { error, bad_key } => u.on_sign_in_failed(error, bad_key),
+        .SignedOut(provider) => { let _ = u.shelve(provider, []) }
+        .Runs { paths, titles } => {
+            if paths.len() == 0 { u.note(.Info, "no recorded runs yet") } else {
+                u.open_modal(.Picker { what: .Replay, title: "Replay a run", items: titles.clone(), values: paths.clone() }, 0)
+            }
+        }
+        .Status { locked, model, endpoint, workdir, branch, sandboxed, net, context } => {
+            u.locked = locked
+            u.model = model.clone()
+            u.endpoint = endpoint.clone()
+            u.workdir = workdir.clone()
+            u.branch = branch.clone()
+            u.sandboxed = sandboxed
+            u.net = net
+            u.context = context
+        }
+        .TurnDone { digest, report } => {
+            if digest.status == "failed" { u.flat_until = u.now + 3000 }
+            if !u.replaying { u.digests.push(digest.clone()) }
+            u.push(.Receipt { digest: digest.clone(), report: report.clone() })
+        }
+        .Replay { on } => {
+            u.replaying = on
+            u.note(.Info, if on { "replay: nothing below is running · Esc stops" } else { "end of replay" })
+        }
+        .Idle => {
+            u.running = false
+            u.streaming = false
+            // Nobody is waiting on these any more; a picker the job opened stays.
+            if u.modal is .Approve { .. } | .Ask { .. } { u.modal = .None }
+            if !u.queued.is_empty() && !u.model.is_empty() {
+                let next = std.mem.replace(mut u.queued, "")
+                let team = std.mem.replace(mut u.queued_team, false)
+                if team { u.start(next, true) } else { u.submit(next) }
+            }
+        }
+    }
+    u.flush_news()
+}
+
+fn Ui.hear(mut u: Ui, text: str, think: bool) {
+    u.heard.push((u.now, text.len()))
+    let n = u.blocks.len()
+    if u.streaming && n > 0 {
+        let same = match u.blocks[n - 1].kind { .Agent(_) => !think, .Think(_) => think, _ => false }
+        if same {
+            let was = std.mem.replace(mut u.blocks[n - 1].kind, .Agent(""))
+            u.blocks[n - 1].kind = match move was {
+                .Agent(t) => { t.push(text); .Agent(t) }
+                .Think(t) => { t.push(text); .Think(t) }
+                k => k,
+            }
+            u.blocks[n - 1].width = 0
+            return
+        }
+    }
+    u.streaming = true
+    u.push(if think { .Think(text.clone()) } else { .Agent(text.clone()) })
+}
+
+fn Ui.tool_done(mut u: Ui, id: str, name: str, ok: bool, output: str, ms: u64, added: u64, removed: u64, diff: str) {
+    for r in mut u.rows {
+        if r.id == id && r.running {
+            r.running = false
+            r.ok = ok
+            r.ms = ms
+        }
+    }
+    let i = u.blocks.len()
+    while i > 0 {
+        i -= 1
+        if u.blocks[i].kind is .Tool { id: have, running, target, .. } {
+            if have == id && running {
+                let kept = target.clone()
+                u.blocks[i] = Block { kind: .Tool { id: id.clone(), name: clean(name), target: kept, running: false, ok, ms, added, removed, output: clean(output), diff: diff.clone() } }
+                return
+            }
+        }
+    }
+}
+
+fn Ui.lane(mut u: Ui, role: str, status: LaneStatus, tokens: u64) {
+    u.streaming = false
+    if status == .Active { u.push(.Role(role.clone())) }
+    for l in mut u.lanes {
+        if l.role == role {
+            l.status = status
+            l.tokens += tokens
+            return
+        }
+    }
+    u.lanes.push(Lane { role: role.clone(), status, tokens })
+}
+
+/// Tokens a second over the last two seconds, estimated at four bytes each.
+pub fn Ui.rate(mut u: Ui) -> u64 {
+    let now = u.now
+    u.heard.retain { h => h.0 + 2000 > now }
+    let bytes: u64 = 0
+    for h in u.heard { bytes += h.1 }
+    bytes / 8
+}
+
+// ---- what the user asks for ----
+
+/// Commands matching what is typed, while it is still a command name.
+pub fn Ui.palette(u: Ui) -> Vec<u64> {
+    let text = u.input.text()
+    let out: Vec<u64> = []
+    if !text.starts_with("/") || text.contains(" ") || text.contains("\n") || !(u.modal is .None) { return out }
+    let all = commands()
+    for i in 0..all.len() { if all[i].name.starts_with(text) { out.push(i) } }
+    if out.len() > 0 { return out }
+    for i in 0..all.len() { if tui.fuzzy_score(text, all[i].name) is .Some(_) { out.push(i) } }
+    out
+}
+
+pub fn Ui.submit(mut u: Ui, raw: str) {
+    let text = raw.trim()
+    if text.is_empty() { return }
+    u.history.push(text.clone())
+    u.recall = u.history.len()
+    u.scroll = 0
+    if text.starts_with("/") {
+        u.command(text)
+        return
+    }
+    u.start(text, false)
+}
+
+fn Ui.start(mut u: Ui, task: str, team: bool) {
+    if u.running {
+        if team { u.note(.Warn, "wait for this turn to finish, then run /team") } else {
+            u.queued = task.clone()
+            u.note(.Info, "queued: $task")
+        }
+        return
+    }
+    if u.model.is_empty() {
+        u.queued = task.clone()
+        u.queued_team = team
+        u.note(.Info, "this will run once you choose a model")
+        if u.settled { u.open_models("") }
+        return
+    }
+    u.running = true
+    u.jobs.push(.Turn { task: task.clone(), team })
+}
+
+fn Ui.command(mut u: Ui, text: str) {
+    let cut = text.find(" ") ?? text.len()
+    let name = text[0..cut].clone()
+    let rest = text[cut..text.len()].trim()
+    // The worker does one thing at a time, so what it must do waits for the turn.
+    let busy = contains_word(["/models", "/login", "/logout", "/default-model", "/dir", "/net", "/rewind", "/replay", "/new", "/skills"], name)
+    if u.running && busy {
+        u.note(.Warn, "$name works between turns · Esc stops this one")
+        return
+    }
+    match name {
+        "/models" | "/model" => if rest.is_empty() {
+            u.open_models("")
+            u.jobs.push(.Refresh)
+        } else { u.use_model(rest, false) },
+        "/login" | "/connect" => u.login(std.text.lower(rest)),
+        "/logout" => u.jobs.push(.Providers(true)),
+        "/default-model" => {
+            let m = if rest.is_empty() { u.model.clone() } else { rest }
+            if m.is_empty() { u.note(.Warn, "no model to save") } else { u.use_model(m, true) }
+        }
+        "/team" => if rest.is_empty() { u.note(.Warn, "/team needs a task") } else { u.start(rest, true) },
+        "/rewind" => u.rewind_picker(),
+        "/replay" => {
+            u.replay_speed = std.num.clamp(std.num.parse_u64(rest) ?? 2, 1, 50)
+            u.jobs.push(.Runs)
+        }
+        "/report" => u.jobs.push(.Report),
+        "/brief" => u.brief(),
+        "/usage" => u.usage_table(),
+        "/last" => u.last(std.num.parse_u64(rest) ?? 1),
+        "/dir" => if rest.is_empty() { u.note(.Info, u.workdir.clone()) } else { u.jobs.push(.Dir(rest)) },
+        "/net" => if rest == "on" || rest == "off" { u.jobs.push(.Net(rest == "on")) } else { u.note(.Info, "network is ${if u.net { "on" } else { "off" }} for sandboxed commands · /net on or /net off") },
+        "/sandbox" => u.note(if u.sandboxed { .Good } else { .Warn }, if u.sandboxed {
+            "sandbox on: commands write only in the project and temp folders, cannot read ~/.ssh and other key stores, and have ${if u.net { "network access" } else { "no network" }}"
+        } else {
+            "sandbox off: every command that is not read-only asks you first"
+        }),
+        "/skills" => u.jobs.push(.Skills),
+        "/quiet" => {
+            u.quiet = !u.quiet
+            for b in mut u.blocks { b.width = 0 }
+            u.note(.Info, if u.quiet { "reasoning hidden" } else { "reasoning shown" })
+        }
+        "/sidebar" => u.sidebar = !u.sidebar,
+        "/motion" => u.motion = !u.motion,
+        "/new" => { u.blocks = []; u.digests = []; u.prompts = []; u.goal = ""; u.jobs.push(.Fresh) }
+        "/clear" => u.blocks = [],
+        "/help" => u.open_modal(.Help, 0),
+        "/quit" | "/exit" => u.leave(),
+        _ => u.note(.Warn, "no command $name · /help lists them"),
+    }
+}
+
+fn Ui.leave(mut u: Ui) {
+    u.stop = true
+    u.jobs.push(.Quit)
+    u.quit = true
+}
+
+fn Ui.rewind_picker(mut u: Ui) {
+    let items: Vec<str> = []
+    let values: Vec<str> = []
+    let i = u.digests.len()
+    while i > 0 {
+        i -= 1
+        let d: view Digest = u.digests[i]
+        items.push("before turn ${i + 1} · ${d.changes.len()} files · ${clip(d.goal.replace("\n", " "), 50)}")
+        values.push("$i")
+    }
+    if items.len() == 0 { u.note(.Info, "nothing to rewind yet") } else {
+        u.open_modal(.Picker { what: .Rewind, title: "Rewind files (the conversation stays)", items, values }, 0)
+    }
+}
+
+fn Ui.brief(mut u: Ui) {
+    if u.digests.len() == 0 { u.note(.Info, "nothing done yet"); return }
+    let s = ""
+    for i in 0..u.digests.len() {
+        let d: view Digest = u.digests[i]
+        s.push("${i + 1}. ${clip(d.goal.replace("\n", " "), 90)} · ${d.status} · ${fmt_ms(d.ms)}\n")
+        for c in d.changes { s.push("   ${c.path} +${c.added} -${c.removed}\n") }
+        for c in d.commands { s.push("   ${if c.ok { "✓" } else { "✗" }} ${clip(c.command.replace("\n", " "), 90)}\n") }
+    }
+    u.note(.Info, s.trim())
+}
+
+fn Ui.usage_table(mut u: Ui) {
+    if u.digests.len() == 0 { u.note(.Info, "no tokens used yet"); return }
+    let s = ""
+    let sum = Usage {}
+    for i in 0..u.digests.len() {
+        let d: view Digest = u.digests[i]
+        sum.prompt += d.usage.prompt
+        sum.completion += d.usage.completion
+        s.push("turn ${i + 1}  ${fmt_tokens(d.usage.prompt)} in  ${fmt_tokens(d.usage.completion)} out\n")
+        for r in d.roles { s.push("  └ ${r.role} ${fmt_tokens(r.tokens)}\n") }
+    }
+    s.push("total   ${fmt_tokens(sum.prompt)} in  ${fmt_tokens(sum.completion)} out")
+    u.note(.Info, s)
+}
+
+fn Ui.last(mut u: Ui, n: u64) {
+    let left = std.num.max(n, 1)
+    let i = u.blocks.len()
+    let found: Option<str> = .None
+    while i > 0 && found is .None {
+        i -= 1
+        if u.blocks[i].kind is .Tool { name, output, running, .. } {
+            if !running {
+                left -= 1
+                if left == 0 { found = .Some("$name\n$output") }
+            }
+        }
+    }
+    u.note(.Info, found ?? "no tool output that far back")
+}
+
+// ---- keys ----
+
+pub fn Ui.key(mut u: Ui, code: u32, mods: u8) {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'c' { u.interrupt(); return }
+    if !(u.modal is .None) {
+        // A dialog that appears mid-word must not take the rest of the word as its answer.
+        if u.now >= u.modal_at + 350 || code == terminal.KEY_ESCAPE { u.modal_key(code, mods) }
+        return
+    }
+    let page = 10
+    if code == terminal.KEY_PAGE_UP { u.scroll += page; return }
+    if code == terminal.KEY_PAGE_DOWN { u.scroll = u.scroll.saturating_sub(page); return }
+    if code == terminal.KEY_ESCAPE {
+        if u.running { u.halt() } else if u.scroll > 0 { u.scroll = 0 } else { u.input.clear() }
+        return
+    }
+    if ctrl && code == 'o' { u.toggle_last(); return }
+    if ctrl && code == 'b' { u.sidebar = !u.sidebar; return }
+    if ctrl && code == 'p' { u.input.set_text("/"); u.palette_sel = 0; return }
+    let menu = u.palette()
+    if menu.len() > 0 {
+        if u.palette_sel >= menu.len() { u.palette_sel = 0 }
+        if code == terminal.KEY_UP { u.palette_sel = (u.palette_sel + menu.len() - 1) % menu.len(); return }
+        if code == terminal.KEY_DOWN { u.palette_sel = (u.palette_sel + 1) % menu.len(); return }
+        if code == terminal.KEY_TAB || (code == terminal.KEY_ENTER && mods == 0) { u.choose_command(menu[u.palette_sel], code == terminal.KEY_TAB); return }
+    }
+    if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && u.input.line_count() <= 1 { u.browse(code == terminal.KEY_UP); return }
+    match u.input.handle_key(tui.KeyEvent { code, mods }) {
+        .Submit => {
+            let text = u.input.text().clone()
+            u.input.clear()
+            u.submit(text)
+        }
+        .Changed => u.palette_sel = 0,
+        _ => {}
+    }
+}
+
+/// Runs a command, or only completes it when it still needs an argument.
+pub fn Ui.choose_command(mut u: Ui, at: u64, complete: bool) {
+    let all = commands()
+    let name = all[at].name.clone()
+    if complete || all[at].args.starts_with("<") { u.input.set_text("$name "); return }
+    u.input.clear()
+    u.submit(name)
+}
+
+fn Ui.browse(mut u: Ui, up: bool) {
+    let n = u.history.len()
+    if n == 0 { return }
+    if up { u.recall = u.recall.saturating_sub(1) } else { u.recall = std.num.min(u.recall + 1, n) }
+    if u.recall < n { u.input.set_text(u.history[u.recall].clone()) } else { u.input.clear() }
+}
+
+fn Ui.halt(mut u: Ui) {
+    u.stop = true
+    u.queued = ""
+}
+
+/// Ctrl-C stops the turn, then clears the line, then leaves on a second press.
+fn Ui.interrupt(mut u: Ui) {
+    if !(u.modal is .None) && !u.running { u.refuse(); return }
+    if u.running {
+        u.refuse()
+        u.halt()
+        return
+    }
+    if !u.input.is_empty() { u.input.clear(); return }
+    if u.quit_at > 0 && u.now < u.quit_at + 2000 { u.leave(); return }
+    u.quit_at = u.now
+    u.note(.Info, "Ctrl-C again to leave")
+}
+
+/// Closes a dialog the worker is waiting on with the safe answer.
+fn Ui.refuse(mut u: Ui) {
+    match u.modal {
+        .Approve { .. } => u.answers.push(.Ruling(.Deny)),
+        .Ask { .. } => u.answers.push(.Text(.None)),
+        _ => {}
+    }
+    u.field = ""
+    if u.busy {
+        u.busy = false
+        u.stop = true
+    }
+    u.modal = .None
+}
+
+pub fn Ui.toggle(mut u: Ui, at: u64) {
+    if at < u.blocks.len() {
+        u.blocks[at].open = !u.blocks[at].open
+        u.blocks[at].width = 0
+    }
+}
+
+fn Ui.toggle_last(mut u: Ui) {
+    let i = u.blocks.len()
+    while i > 0 {
+        i -= 1
+        if u.blocks[i].kind is .Tool { .. } { u.toggle(i); return }
+    }
+}
+
+/// Rows of the open picker that match its filter.
+pub fn filtered(items: Vec<str>, filter: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let f = std.text.lower(filter)
+    for i in 0..items.len() { if f.is_empty() || std.text.lower(items[i]).contains(f) { out.push(i) } }
+    out
+}
+
+fn Ui.modal_key(mut u: Ui, code: u32, mods: u8) {
+    if code == terminal.KEY_ESCAPE { u.refuse(); return }
+    if u.modal is .Prompt { .. } { u.prompt_key(code, mods); return }
+    let step: i64 = if code == terminal.KEY_UP || code == terminal.KEY_LEFT { -1 } else if code == terminal.KEY_DOWN || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB { 1 } else { 0 }
+    let choices: u64 = match u.modal {
+        .Picker { items, .. } => filtered(items, u.filter).len(),
+        .Approve { .. } => 3,
+        .Ask { options, .. } => options.len(),
+        _ => 0,
+    }
+    let sideways = code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT
+    let asking = u.modal is .Ask { .. }
+    if step != 0 && choices > 0 && !(asking && sideways) {
+        u.sel = turn(u.sel, step, choices)
+        return
+    }
+    if asking {
+        // A typed answer wins over the highlighted choice.
+        if (u.input.handle_key(tui.KeyEvent { code, mods })) is .Submit { u.choose(u.sel) }
+        return
+    }
+    if u.modal is .Help {
+        if code == terminal.KEY_ENTER || code == 'q' { u.modal = .None }
+        return
+    }
+    if u.modal is .Approve { .. } {
+        let at: u64 = if code == 'y' { 0 } else if code == 'a' { 1 } else if code == 'n' { 2 } else if code == terminal.KEY_ENTER { u.sel } else { return }
+        u.choose(at)
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        let row: Option<u64> = match u.modal { .Picker { items, .. } => filtered(items, u.filter).get_cloned(u.sel), _ => .None }
+        if row is .Some(at) { u.choose(at) }
+        return
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if !u.filter.is_empty() { u.filter = u.filter[0..u.filter.floor_char_boundary(u.filter.len() - 1)].clone() }
+        u.sel = 0
+    } else if code >= 32 && code < 0xE000 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+        u.filter.push(std.text.from_scalar(code))
+        u.sel = 0
+    }
+}
+
+fn turn(sel: u64, step: i64, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if step < 0 { (sel + n - 1) % n } else { (sel + 1) % n }
+}
+
+/// Takes choice `at` of the open dialog.
+pub fn Ui.choose(mut u: Ui, at: u64) {
+    let was = std.mem.replace(mut u.modal, .None)
+    match was {
+        .Picker { what, values, .. } => {
+            if at >= values.len() { return }
+            let value = values[at].clone()
+            match what {
+                .Model => {
+                    let parts = value.split("\t")
+                    if parts.len() == 2 { u.jobs.push(.Model { provider: parts[0].clone(), name: parts[1].clone(), save: false }) }
+                }
+                .Login => u.ask_key(value),
+                .Logout => u.jobs.push(.SignOut(value)),
+                .Rewind => u.jobs.push(.Rewind(std.num.parse_u64(value) ?? 0)),
+                .Replay => { u.running = true; u.jobs.push(.Replay { path: value, speed: u.replay_speed }) }
+            }
+        }
+        .Approve { .. } => u.answers.push(.Ruling(if at == 0 { .Once } else if at == 1 { .Always } else { .Deny })),
+        .Ask { options, .. } => {
+            let typed = u.input.text().trim()
+            u.input.clear()
+            let answer: Option<str> = if !typed.is_empty() { .Some(typed) } else { options.get_cloned(at) }
+            u.answers.push(.Text(answer))
+        }
+        _ => {}
+    }
+}
+
+pub fn Ui.wheel(mut u: Ui, up: bool) {
+    if !(u.modal is .None) { u.modal_key(if up { terminal.KEY_UP } else { terminal.KEY_DOWN }, 0); return }
+    if up { u.scroll += 3 } else { u.scroll = u.scroll.saturating_sub(3) }
+}

@@ -1,0 +1,439 @@
+/// The tools the model can call. File tools stay inside the project and never follow symlinks.
+namespace hemo
+
+const KEEP_BYTES: u64 = 262_144
+const WALK_FILES: u64 = 5000
+
+/// Everything a tool needs to know about where it runs.
+pub struct Site {
+    pub workdir: str
+    pub user_home: str
+    /// Hemogoblin's own folder.
+    pub home: str
+    pub env: Vec<str> = []
+    pub sandboxed: bool = false
+    pub net: bool = false
+    pub codegraph: bool = false
+}
+
+const TOOLS_READ: str = r#"{"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file in the project, optionally a line range.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","description":"1-based first line"},"end_line":{"type":"integer","description":"1-based last line, inclusive"}},"required":["path"]}}},{"type":"function","function":{"name":"list_files","description":"List files under a project folder, skipping .git, node_modules and build output.","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"search_files","description":"Search file contents with an extended regular expression.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"load_skill","description":"Load the full instructions of an installed skill.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#
+
+const TOOLS_ACT: str = r#",{"type":"function","function":{"name":"write_file","description":"Create a file or replace all of it. Prefer edit_file for an existing file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit_file","description":"Replace one exact piece of text in a file. old_text must occur exactly once, so include enough surrounding lines.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}},{"type":"function","function":{"name":"run_bash","description":"Run a shell command in the project folder. Writes outside the project and network access are normally blocked by a sandbox.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","description":"Default 60, at most 600"}},"required":["command"]}}},{"type":"function","function":{"name":"web_fetch","description":"Fetch one public web page as text. Redirects are reported, not followed.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},{"type":"function","function":{"name":"ask_user","description":"Ask the user to decide something only they can decide.","parameters":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"},"description":"2 to 6 short choices, recommended first"}},"required":["question"]}}},{"type":"function","function":{"name":"install_skill","description":"Save a new skill for future runs. Only when the user asked for it.","parameters":{"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string","description":"The whole SKILL.md"}},"required":["name","content"]}}}"#
+
+const TOOL_CODEGRAPH: str = r#",{"type":"function","function":{"name":"codegraph","description":"Query this project's CodeGraph index. Prefer it over broad listing and searching.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["query","context","files","affected","status"]},"input":{"type":"string","description":"Symbol, task or file, depending on the action"}},"required":["action"]}}}"#
+
+/// `read_only` is for the team roles that plan and review.
+pub fn tool_schemas(site: Site, read_only: bool) -> str {
+    let out = "[$TOOLS_READ"
+    if !read_only { out.push(TOOLS_ACT) }
+    if site.codegraph { out.push(TOOL_CODEGRAPH) }
+    out.push("]")
+    out
+}
+
+/// What a call acts on, for one line of the transcript.
+pub fn target_of(name: str, args: std.json.Value) -> str {
+    let key = match name {
+        "run_bash" => "command",
+        "search_files" => "pattern",
+        "web_fetch" => "url",
+        "ask_user" => "question",
+        "load_skill" | "install_skill" => "name",
+        "codegraph" => "input",
+        _ => "path",
+    }
+    json_text(args, key).replace("\n", " ⏎ ")
+}
+
+fn failed(why: str) -> ToolResult { ToolResult { ok: false, output: "error: $why" } }
+fn done(output: str) -> ToolResult { ToolResult { ok: true, output: output.clone() } }
+
+/// `path` as an absolute path inside the project, or why it isn't one.
+pub fn confine(workdir: str, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(workdir, path) })
+    if full == workdir { return .Ok(full) }
+    let root = "$workdir/"
+    if !full.starts_with(root) { return .Err("$path is outside the project folder") }
+    let at = workdir.clone()
+    let inner = full[root.len()..full.len()].clone()
+    for part in inner.split("/") {
+        at.push("/")
+        at.push(part)
+        match try std.sys.Fs.stat(at) {
+            .Ok(st) => if st.kind is .Symlink { return .Err("$path goes through a symlink") },
+            .Err(_) => break,
+        }
+    }
+    .Ok(full)
+}
+
+/// [[confine]], minus Hemogoblin's own folder, which holds the API keys and may lie inside a project
+/// as wide as the home folder.
+fn reach(site: Site, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match confine(site.workdir, path) {
+        .Ok(full) => if full == site.home || full.starts_with("${site.home}/") { .Err("$path is private to Hemogoblin") } else { .Ok(full.clone()) },
+        .Err(why) => .Err(why.clone()),
+    }
+}
+
+fn read_opt(full: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_text(full)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }
+}
+
+pub fn read_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Fs } {
+    let path = json_text(args, "path")
+    let .Ok(full) = reach(site, path) else { return failed("$path is outside the project or behind a symlink") }
+    let .Some(text) = read_opt(full) else { return failed("cannot read $path as text") }
+    let first = std.num.max(json_u64(args, "start_line"), 1)
+    let last = json_u64(args, "end_line")
+    let lines = split_lines(text)
+    if last == 0 || last > lines.len() { last = lines.len() }
+    let out = ""
+    let n = first
+    while n <= last {
+        out.push("$n\t${lines[n - 1]}\n")
+        if out.len() > MAX_OUTPUT {
+            out.push("…(stopped at line $n of ${lines.len()}; read a range for more)")
+            break
+        }
+        n += 1
+    }
+    done(if out.is_empty() { "(empty)" } else { out })
+}
+
+fn save(full: str, path: str, before: Option<str>, after: str) -> ToolResult needs { std.sys.Fs } {
+    let wrote = try {
+        std.sys.Fs.make_dir_all(std.path.parent(full) ?? "/")?
+        std.sys.write_text(full, after)?
+    }
+    if wrote is .Err(e) { return failed("$e") }
+    let change = file_change(path, before, after)
+    if after.len() > KEEP_BYTES || (before ?? "").len() > KEEP_BYTES { change.truncated = true }
+    ToolResult { ok: true, output: "wrote $path (+${change.added} -${change.removed})", change: .Some(change) }
+}
+
+fn relative_to(site: Site, full: str) -> str { std.path.relative(site.workdir, full) }
+
+pub fn write_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Fs } {
+    let path = json_text(args, "path")
+    if args.get_view("content") is .None { return failed("content is missing") }
+    let .Ok(full) = reach(site, path) else { return failed("$path is outside the project or behind a symlink") }
+    let before = read_opt(full)
+    if before is .None && (std.sys.Fs.exists(full) ?? true) { return failed("$path exists and is not a text file") }
+    save(full, relative_to(site, full), before, json_text(args, "content"))
+}
+
+pub fn edit_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Fs } {
+    let path = json_text(args, "path")
+    let old = json_text(args, "old_text")
+    if old.is_empty() { return failed("old_text is empty") }
+    let .Ok(full) = reach(site, path) else { return failed("$path is outside the project or behind a symlink") }
+    let .Some(before) = read_opt(full) else { return failed("cannot read $path as text") }
+    let at = before.find(old) ?? before.len()
+    if at == before.len() { return failed("old_text was not found in $path; read the file again") }
+    if (before.find_from(old, at + 1) ?? before.len()) < before.len() { return failed("old_text occurs more than once in $path; include more lines") }
+    let after = "${before[0..at]}${json_text(args, "new_text")}${before[(at + old.len())..before.len()]}"
+    save(full, relative_to(site, full), .Some(before), after)
+}
+
+fn skipped_dir(name: str) -> bool {
+    contains_word([".git", "node_modules", ".blood", "target", "dist", "build", ".next", ".venv", "venv", "__pycache__", ".codegraph", ".cache"], name)
+}
+
+/// Project-relative files under `dir`, at most `max`.
+pub fn walk_files(workdir: str, dir: str, max: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let todo: Vec<str> = [dir.clone()]
+    while (try todo.pop()).ok() is .Some(d) {
+        let entries = std.sys.Fs.list(d) ?? []
+        entries.sort_by { a, b => b.name.cmp(a.name) }
+        for e in entries {
+            let full = std.path.join(d, e.name)
+            match e.kind {
+                .Dir => if !skipped_dir(e.name) { todo.push(full) },
+                .File => out.push(std.path.relative(workdir, full)),
+                _ => {}
+            }
+            if out.len() >= max { return out }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn list_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Fs } {
+    let path = json_text(args, "path")
+    let .Ok(full) = reach(site, if path.is_empty() { "." } else { path }) else { return failed("$path is outside the project or behind a symlink") }
+    let files = walk_files(site.workdir, full, 1000)
+    if files.len() == 0 { return done("(no files)") }
+    let out = std.text.join(files, "\n")
+    if files.len() >= 1000 { out.push("\n…(first 1000 files; list a subfolder for more)") }
+    done(out)
+}
+
+pub fn search_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Hub } {
+    let path = json_text(args, "path")
+    let pattern = json_text(args, "pattern")
+    if pattern.is_empty() { return failed("pattern is empty") }
+    let .Ok(full) = reach(site, if path.is_empty() { "." } else { path }) else { return failed("$path is outside the project or behind a symlink") }
+    let argv: Vec<str> = ["-rnIE", "-m", "50"]
+    for d in [".git", "node_modules", ".blood", "target", "dist", "build", ".venv", ".codegraph"] { argv.push("--exclude-dir=$d") }
+    if site.home.starts_with("${site.workdir}/") { argv.push("--exclude-dir=${leaf_name(site.home)}") }
+    argv.push("-e")
+    argv.push(pattern)
+    argv.push("--")
+    let rel = relative_to(site, full)
+    argv.push(if rel.is_empty() { "." } else { rel })
+    let r = run_program("/usr/bin/grep", argv, site.workdir, site.env, 30_000)
+    if r.code == 1 { return done("(no matches)") }
+    ToolResult { ok: r.ok(), output: r.output }
+}
+
+/// Text files in the working tree as they are now: what changed since HEAD in a git repository,
+/// otherwise every small file.
+fn tree_state(site: Site, tracked: Vec<str>) -> Map<str, str> needs { std.sys.Fs } {
+    let m = Map.new<str, str>()
+    for f in tracked {
+        if read_opt("${site.workdir}/$f") is .Some(text) { if text.len() <= KEEP_BYTES { m.insert(f.clone(), text) } }
+    }
+    m
+}
+
+fn git(site: Site, args: Vec<str>) -> RunResult needs { std.sys.Process, std.sys.Clock, Hub } {
+    let argv: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]
+    for a in args { argv.push(a.clone()) }
+    run_program("/usr/bin/git", argv, site.workdir, site.env, 15_000)
+}
+
+/// Dirty paths, or `None` outside a repository rooted here.
+fn git_dirty(site: Site) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Hub } {
+    if !(std.sys.Fs.exists("${site.workdir}/.git") ?? false) { return .None }
+    let r = git(site, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"])
+    if !r.ok() { return .None }
+    let out: Vec<str> = []
+    for e in r.output.split("\0") { if e.len() > 3 { out.push(e[3..e.len()].clone()) } }
+    .Some(out)
+}
+
+pub struct BashOutcome {
+    pub result: ToolResult
+    pub changes: Vec<FileChange> = []
+    pub timed_out: bool = false
+    pub stopped: bool = false
+}
+
+pub fn bash_tool(site: Site, args: std.json.Value) -> BashOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Hub } {
+    let command = json_text(args, "command")
+    if command.trim().is_empty() { return BashOutcome { result: failed("command is empty") } }
+    let secs = json_u64(args, "timeout_seconds")
+    secs = if secs == 0 { 60 } else { std.num.min(secs, 600) }
+    let watch = assess_command(command) != .Low
+    let dirty: Option<Vec<str>> = if watch { git_dirty(site) } else { .None }
+    let in_git = dirty is .Some(_)
+    let before = Map.new<str, str>()
+    if watch { before = tree_state(site, if in_git { dirty ?? [] } else { walk_files(site.workdir, site.workdir, WALK_FILES) }) }
+    let r = if site.sandboxed {
+        run_tethered("/usr/bin/sandbox-exec", ["-p", sandbox_profile(site.workdir, site.user_home, site.home, site.net), "/bin/sh", "-c", command.clone()], site.workdir, site.env, secs * 1000)
+    } else {
+        run_tethered("/bin/sh", ["-c", command.clone()], site.workdir, site.env, secs * 1000)
+    }
+    let changes: Vec<FileChange> = []
+    if watch {
+        let seen = if in_git { git_dirty(site) ?? [] } else { walk_files(site.workdir, site.workdir, WALK_FILES) }
+        for f in before.keys_view() { if !contains_str(seen, f) { seen.push(f.clone()) } }
+        for f in seen {
+            let full = "${site.workdir}/$f"
+            let old = before.get_cloned(f)
+            // Clean before the command, dirty after it: HEAD has the old text.
+            if old is .None && in_git && !contains_str(dirty ?? [], f) {
+                let head = git(site, ["show", "HEAD:$f"])
+                if head.ok() && head.output.len() < MAX_OUTPUT { old = .Some(head.output) }
+            }
+            match read_opt(full) {
+                .Some(text) => {
+                    if text.len() > KEEP_BYTES { continue }
+                    if old is .None || (old ?? "") != text { changes.push(file_change(f, old, text)) }
+                }
+                .None => {
+                    if old is .Some(_) && !(std.sys.Fs.exists(full) ?? true) {
+                        let gone = file_change(f, old, "")
+                        gone.deleted = true
+                        changes.push(gone)
+                    }
+                }
+            }
+        }
+    }
+    let output = r.output
+    if output.trim().is_empty() { output = "(no output)" }
+    if r.code != 0 { output.push("\n[exit ${r.code}]") }
+    BashOutcome { result: ToolResult { ok: r.code == 0, output }, changes, timed_out: r.timed_out, stopped: r.stopped }
+}
+
+fn contains_str(v: Vec<str>, s: str) -> bool {
+    for x in v { if x == s { return true } }
+    false
+}
+
+/// Addresses a public page has no business living at.
+pub fn private_address(host: str) -> bool {
+    let h = std.text.lower(host).replace("[", "").replace("]", "")
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") { return true }
+    if h.starts_with("::ffff:") { h = h[7..h.len()].clone() }
+    if h.contains(":") {
+        if h == "::1" || h == "::" { return true }
+        return h.starts_with("fc") || h.starts_with("fd") || h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb")
+    }
+    let parts = h.split(".")
+    if parts.len() != 4 { return false }
+    let a = std.num.parse_u64(parts[0]) ?? 999
+    let b = std.num.parse_u64(parts[1]) ?? 999
+    if a == 999 { return false }
+    a == 0 || a == 10 || a == 127 || a >= 224 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127)
+}
+
+fn url_host(url: str) -> str {
+    let at = url.find("://") ?? url.len()
+    if at == url.len() { return "" }
+    let rest = url[(at + 3)..url.len()].clone()
+    for stop in ["/", "?", "#"] { rest = rest.split(stop)[0].clone() }
+    let auth = rest.split("@")
+    rest = auth[auth.len() - 1].clone()
+    if rest.starts_with("[") { return rest.split("]")[0].clone() }
+    rest.split(":")[0].clone()
+}
+
+pub fn web_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Process, std.sys.Clock, Hub } {
+    let url = json_text(args, "url").trim()
+    if !url.starts_with("https://") && !url.starts_with("http://") { return failed("only http and https URLs") }
+    if private_address(url_host(url)) { return failed("${url_host(url)} is not a public address") }
+    let argv: Vec<str> = ["--silent", "--show-error", "--globoff", "--proto", "=http,https", "--connect-timeout", "10", "--max-time", "25", "--max-filesize", "2000000", "--user-agent", "Mozilla/5.0 (text fetcher)", "--write-out", "\n$STATUS_TAG%{remote_ip} %{http_code} %{redirect_url}", "--url", url.clone()]
+    let r = run_program("/usr/bin/curl", argv, site.workdir, site.env, 30_000)
+    let cut = r.output.find(STATUS_TAG) ?? r.output.len()
+    if cut == r.output.len() {
+        return if r.ok() { done(html_text(r.output)) } else { failed(clip(r.output, 300)) }
+    }
+    let trailer = r.output[(cut + STATUS_TAG.len())..r.output.len()].clone()
+    let info = trailer.split(" ")
+    // The name may resolve somewhere private even when it looks public.
+    if private_address(info[0]) { return failed("${url_host(url)} resolved to a private address") }
+    if info.len() > 2 && !info[2].is_empty() { return done("redirects to ${info[2]}") }
+    let page = r.output[0..cut].clone()
+    let body = html_text(page)
+    ToolResult { ok: r.ok(), output: "HTTP ${if info.len() > 1 { info[1].clone() } else { "?" }}\n$body" }
+}
+
+/// Drops tags, scripts and styles, and folds blank lines.
+pub fn html_text(html: str) -> str {
+    if !html.contains("<") { return html.clone() }
+    let low = std.text.ascii_lower_str(html)
+    let out = ""
+    let i: u64 = 0
+    while i < html.len() {
+        let open = html.find_from("<", i) ?? html.len()
+        out.push(html[i..open])
+        if open >= html.len() { break }
+        let skip = ""
+        for t in ["script", "style", "svg", "head"] { if low[open..low.len()].starts_with("<$t") { skip = "</$t" } }
+        let from = if skip.is_empty() { open } else { low.find_from(skip, open) ?? html.len() }
+        let close = html.find_from(">", from) ?? html.len()
+        for t in ["<br", "<p", "</p", "<div", "</div", "<li", "<h", "</h", "<tr"] {
+            if low[open..low.len()].starts_with(t) { out.push("\n"); break }
+        }
+        i = close + 1
+    }
+    let text = ""
+    for l in out.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&").split("\n") {
+        if !l.trim().is_empty() { text.push(l.trim()); text.push("\n") }
+    }
+    text
+}
+
+pub fn codegraph_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Process, std.sys.Clock, Hub } {
+    let action = json_text(args, "action")
+    let input = json_text(args, "input")
+    if !contains_word(["query", "context", "files", "affected", "status"], action) { return failed("unknown codegraph action") }
+    if input.starts_with("-") { return failed("input cannot start with a dash") }
+    let argv: Vec<str> = ["codegraph", action]
+    if !input.is_empty() { argv.push(input) }
+    let r = run_program("/usr/bin/env", argv, site.workdir, site.env, 30_000)
+    ToolResult { ok: r.ok(), output: r.output }
+}
+
+test "paths cannot leave the project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/src")?
+        std.sys.write_text("/w/src/a.txt", "one\ntwo\n")?
+        assert confine("/w", "src/a.txt") is .Ok(_)
+        assert confine("/w", "src/new/b.txt") is .Ok(_)
+        assert confine("/w", "../etc/passwd") is .Err(_)
+        assert confine("/w", "/etc/passwd") is .Err(_)
+        assert confine("/w", "/work/x") is .Err(_)
+        assert confine("/w", "src/../../x") is .Err(_)
+    }
+}
+
+test "read, edit and write report what they did" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "one\ntwo\nthree\n")?
+        let site = Site { workdir: "/w", user_home: "/u", home: "/u/.hemogoblin" }
+        let r = read_tool(site, std.json.Value.parse("{\"path\":\"a.txt\",\"start_line\":2,\"end_line\":2}")?)
+        assert r.output == "2\ttwo\n"
+        let e = edit_tool(site, std.json.Value.parse("{\"path\":\"a.txt\",\"old_text\":\"two\",\"new_text\":\"2\"}")?)
+        assert e.ok
+        assert std.sys.Fs.read_text("/w/a.txt")? == "one\n2\nthree\n"
+        let dup = edit_tool(site, std.json.Value.parse("{\"path\":\"a.txt\",\"old_text\":\"e\",\"new_text\":\"x\"}")?)
+        assert !dup.ok
+        let w = write_tool(site, std.json.Value.parse("{\"path\":\"d/new.txt\",\"content\":\"hi\\n\"}")?)
+        assert w.ok && std.sys.Fs.read_text("/w/d/new.txt")? == "hi\n"
+        assert walk_files("/w", "/w", 10).len() == 2
+        // With the whole home folder as the project, the keys stay out of reach.
+        let wide = Site { workdir: "/w", user_home: "/w", home: "/w/.hemogoblin" }
+        std.sys.Fs.make_dir_all("/w/.hemogoblin")?
+        std.sys.write_text("/w/.hemogoblin/auth.json", "[]")?
+        for p in [".hemogoblin/auth.json", "d/../.hemogoblin/auth.json", "/w/.hemogoblin/auth.json"] {
+            assert !read_tool(wide, std.json.Value.parse("{\"path\":\"$p\"}")?).ok
+        }
+    }
+}
+
+test "private addresses are refused however they are written" {
+    for h in ["localhost", "127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.1", "169.254.169.254", "::1", "[fd00::1]", "::ffff:127.0.0.1", ""] { assert private_address(h) }
+    for h in ["example.com", "8.8.8.8", "172.32.0.1", "2606:4700::1"] { assert !private_address(h) }
+    assert url_host("https://user@evil.test:8080/x?y") == "evil.test"
+    assert url_host("http://a.test#@127.0.0.1/") == "a.test"
+}
+
+test "html becomes readable text" {
+    assert html_text("<head><title>x</title></head><h1>Hi</h1><script>a<b</script><p>a &amp; b</p>") == "Hi\na & b\n"
+}
+
+test "changes made by shell commands are seen and can be rewound" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Hub.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("hemo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = std.sys.Fs.resolve(dir.path())?
+        let site = Site { workdir: w.clone(), user_home: "/u", home: "/u/x" }
+        std.sys.write_text("$w/a.txt", "old\n")?
+        std.sys.write_text("$w/b c.txt", "keep\n")?
+        let run = "git init -q . && git add -A && git -c user.name=t -c user.email=t@t commit -qm x"
+        assert run_program("/bin/sh", ["-c", run], w, [], 10_000).ok()
+        let args = std.json.Value.parse("{\"command\":\"echo new > a.txt; rm \\\"b c.txt\\\"; echo c > d.txt\"}")?
+        for in_git in [true, false] {
+            if !in_git { std.sys.Fs.remove_tree("$w/.git")? }
+            let o = bash_tool(site, args)
+            assert o.result.ok && o.changes.len() == 3
+            let turns: Vec<Digest> = [Digest { changes: o.changes.clone() }]
+            let r = rewind(w, mut turns, 0)
+            assert r.restored == 3 && r.skipped.len() == 0
+            assert std.sys.Fs.read_text("$w/a.txt")? == "old\n" && std.sys.Fs.read_text("$w/b c.txt")? == "keep\n"
+            assert !std.sys.Fs.exists("$w/d.txt")?
+        }
+    }
+}

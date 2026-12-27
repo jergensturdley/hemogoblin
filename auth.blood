@@ -1,0 +1,346 @@
+/// Providers, saved keys and signing in. A key is checked against its provider before it is saved.
+namespace hemo
+
+pub struct Provider {
+    pub id: str
+    pub label: str
+    pub url: str
+    /// Variables that may already hold a key. Empty for local servers, which need none.
+    pub env: Vec<str>
+    pub keys_page: str
+    /// Asked before the model list where that list is public and so proves nothing about a key.
+    pub check: str = ""
+}
+
+pub fn providers() -> Vec<Provider> {
+    [
+        Provider { id: "anthropic", label: "Anthropic", url: "https://api.anthropic.com/v1", env: ["ANTHROPIC_API_KEY"], keys_page: "https://platform.claude.com/keys/api-keys" },
+        Provider { id: "openai", label: "OpenAI", url: "https://api.openai.com/v1", env: ["OPENAI_API_KEY"], keys_page: "https://platform.openai.com/api-keys" },
+        Provider { id: "openrouter", label: "OpenRouter", url: "https://openrouter.ai/api/v1", env: ["OPENROUTER_API_KEY"], keys_page: "https://openrouter.ai/keys", check: "/key" },
+        Provider { id: "gemini", label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", env: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], keys_page: "https://aistudio.google.com/apikey" },
+        Provider { id: "groq", label: "Groq", url: "https://api.groq.com/openai/v1", env: ["GROQ_API_KEY"], keys_page: "https://console.groq.com/keys" },
+        Provider { id: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1", env: ["DEEPSEEK_API_KEY"], keys_page: "https://platform.deepseek.com/api_keys" },
+        Provider { id: "mistral", label: "Mistral", url: "https://api.mistral.ai/v1", env: ["MISTRAL_API_KEY"], keys_page: "https://console.mistral.ai/api-keys" },
+        Provider { id: "xai", label: "xAI", url: "https://api.x.ai/v1", env: ["XAI_API_KEY"], keys_page: "https://console.x.ai" },
+        Provider { id: "together", label: "Together", url: "https://api.together.xyz/v1", env: ["TOGETHER_API_KEY"], keys_page: "https://api.together.ai/settings/api-keys" },
+        Provider { id: "fireworks", label: "Fireworks", url: "https://api.fireworks.ai/inference/v1", env: ["FIREWORKS_API_KEY"], keys_page: "https://app.fireworks.ai/settings/users/api-keys" },
+        Provider { id: "cerebras", label: "Cerebras", url: "https://api.cerebras.ai/v1", env: ["CEREBRAS_API_KEY"], keys_page: "https://cloud.cerebras.ai" },
+        Provider { id: "moonshot", label: "Moonshot", url: "https://api.moonshot.ai/v1", env: ["MOONSHOT_API_KEY"], keys_page: "https://platform.moonshot.ai/console/api-keys" },
+        Provider { id: "zai", label: "Z.ai", url: "https://api.z.ai/api/paas/v4", env: ["ZAI_API_KEY"], keys_page: "https://z.ai/manage-apikey/apikey-list" },
+        Provider { id: "ollama", label: "Ollama", url: "http://127.0.0.1:11434/v1", env: [], keys_page: "" },
+        Provider { id: "lmstudio", label: "LM Studio", url: "http://127.0.0.1:1234/v1", env: [], keys_page: "" },
+    ]
+}
+
+pub fn find_provider(id: str) -> Option<Provider> {
+    for p in providers() { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+/// A saved key. For a custom endpoint `id` is its host.
+@derive(std.Json)
+pub struct Credential {
+    pub id: str
+    pub url: str
+    pub key: str
+}
+
+fn vault_path(home: str) -> str { "$home/auth.json" }
+
+/// `Err` when the file is there but unreadable, so that saving never wipes keys it could not read.
+pub fn load_vault(home: str) -> Result<Vec<Credential>, str> needs { std.sys.Fs } {
+    let path = vault_path(home)
+    if !(std.sys.Fs.exists(path) ?? true) { return .Ok([]) }
+    let .Some(text) = read_opt(path) else { return .Err("cannot read $path") }
+    match try std.json.decode<Vec<Credential>>(text) {
+        .Ok(v) => .Ok(v.clone()),
+        .Err(_) => .Err("$path is not valid JSON; fix or delete it"),
+    }
+}
+
+/// Written beside the old file with owner-only access, then moved over it.
+pub fn save_vault(home: str, items: Vec<Credential>) -> bool needs { std.sys.Fs } {
+    let path = vault_path(home)
+    let fresh = "$path.new"
+    let _ = try std.sys.Fs.create_dir_mode(home, 0o700)
+    let _ = try std.sys.Fs.remove(fresh)
+    (try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.json.encode<Vec<Credential>>(items))?
+        std.sys.Fs.rename(fresh, path)?
+    }) is .Ok(_)
+}
+
+/// Every key the environment already holds, one per provider.
+pub fn env_credentials() -> Vec<Credential> needs { std.sys.Env } {
+    let out: Vec<Credential> = []
+    for p in providers() {
+        for name in p.env {
+            let key = env_or(name).trim()
+            if !key.is_empty() { out.push(Credential { id: p.id.clone(), url: name.clone(), key }); break }
+        }
+    }
+    out
+}
+
+fn find_credential(v: Vec<Credential>, id: str) -> Option<Credential> {
+    for c in v { if c.id == id { return .Some(c.clone()) } }
+    .None
+}
+
+/// Endpoints with a key, or that were added by hand. A saved key wins over the environment's.
+pub fn Session.connected(s: Session) -> Vec<Endpoint> {
+    let out: Vec<Endpoint> = []
+    if s.extra is .Some(e) { out.push(e.clone()) }
+    for p in providers() {
+        let c = find_credential(s.vault, p.id)
+        if c is .None { c = find_credential(s.env_keys, p.id) }
+        if c is .Some(c) { out.push(Endpoint { name: p.id.clone(), url: p.url.clone(), key: c.key.clone() }) }
+    }
+    for c in s.vault {
+        let taken = find_provider(c.id) is .Some(_)
+        for e in out { if e.name == c.id { taken = true } }
+        if !taken { out.push(Endpoint { name: c.id.clone(), url: c.url.clone(), key: c.key.clone() }) }
+    }
+    out
+}
+
+/// [[Session.connected]] plus the local servers, which may start at any time.
+pub fn Session.watched(s: Session) -> Vec<Endpoint> {
+    let out = s.connected()
+    for p in providers() { if p.env.len() == 0 { out.push(Endpoint { name: p.id.clone(), url: p.url.clone(), key: "" }) } }
+    out
+}
+
+pub fn Session.endpoint(s: Session, name: str) -> Option<Endpoint> {
+    for e in s.watched() { if e.name == name { return .Some(e.clone()) } }
+    .None
+}
+
+/// Forgives what comes along when a key is copied. `None` if it cannot be a key: anything but
+/// visible ASCII could smuggle a second header into the request.
+pub fn clean_key(raw: str) -> Option<str> {
+    let k = std.text.trim_matches(std.text.trim_matches(raw.trim(), "\""), "'").trim()
+    if std.text.lower(k).starts_with("bearer ") { k = after(k, 7).trim() }
+    let bs: [u8] = k
+    for b in bs { if b <= ' ' || b > '~' { return .None } }
+    .Some(k)
+}
+
+/// An address as typed, made into a base URL.
+pub fn clean_url(raw: str) -> Option<str> {
+    let u = raw.trim()
+    let bs: [u8] = u
+    if bs.len() == 0 { return .None }
+    for b in bs { if b <= ' ' || b > '~' { return .None } }
+    if !u.contains("://") {
+        let local = "http://$u"
+        u = if is_loopback(local) { local } else { "https://$u" }
+    }
+    if !u.starts_with("http://") && !u.starts_with("https://") { return .None }
+    for tail in ["/", "/chat/completions", "/models", "/"] {
+        if u.ends_with(tail) { u = u[0..(u.len() - tail.len())].clone() }
+    }
+    if url_place(u).is_empty() || url_place(u).contains("@") { return .None }
+    .Some(u)
+}
+
+/// `host:port` of a URL, the name a custom endpoint goes by.
+pub fn url_place(url: str) -> str {
+    let at = url.find("://") ?? url.len()
+    if at == url.len() { return "" }
+    let rest = url[(at + 3)..url.len()].clone()
+    for stop in ["/", "?", "#"] { rest = rest.split(stop)[0].clone() }
+    rest
+}
+
+const NOT_CHAT: [str; 17] = ["embed", "whisper", "tts", "dall-e", "moderation", "transcribe", "realtime", "sora", "rerank", "-image", "imagen", "veo-", "lyria", "guard", "audio", "davinci-002", "babbage-002"]
+
+/// Leaves out models that plainly cannot hold a conversation. `/model name` still takes any name.
+pub fn chat_models(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        let low = std.text.lower(n)
+        let skip = false
+        for m in NOT_CHAT { if low.contains(m) { skip = true } }
+        if !skip { out.push(n.clone()) }
+    }
+    out
+}
+
+/// The models a key can really use: where the list is public, the key is checked first.
+pub fn fetch_models(ep: Endpoint) -> Vec<str> needs { Llm } fails { LlmError } {
+    if find_provider(ep.name) is .Some(p) { if !p.check.is_empty() { let _ = Llm.get(ep, p.check)? } }
+    chat_models(parse_models(Llm.get(ep, "/models")?))
+}
+
+/// What came of signing in. `bad_key` tells a wrong key from a wrong address.
+pub struct SignIn {
+    pub ep: Endpoint
+    pub models: Vec<str> = []
+    pub error: str = ""
+    pub bad_key: bool = false
+    pub warning: str = ""
+}
+
+fn refused(ep: Endpoint, e: LlmError) -> SignIn {
+    let low = std.text.lower(e.message)
+    let bad = e.status == 401 || e.status == 403 || (e.status == 400 && low.contains("key"))
+    SignIn { ep: ep.clone(), error: if bad { "${url_place(ep.url)} refused the key: ${e.message}" } else { "${url_place(ep.url)}: ${e.message}" }, bad_key: bad }
+}
+
+/// Tries a key before anything is saved.
+pub fn try_provider(p: Provider, key: str) -> SignIn needs { Llm } {
+    let ep = Endpoint { name: p.id.clone(), url: p.url.clone(), key: key.clone() }
+    match try fetch_models(ep) {
+        .Ok(models) => SignIn { ep, models: models.clone() },
+        .Err(e) => refused(ep, e),
+    }
+}
+
+/// Tries the address as given, then with `/v1`, which people often leave out.
+pub fn try_custom(url: str, key: str) -> SignIn needs { Llm } {
+    let first = Endpoint { name: url_place(url), url: url.clone(), key: key.clone() }
+    let tries: Vec<Endpoint> = [first.clone()]
+    if !url.ends_with("/v1") { tries.push(Endpoint { name: url_place(url), url: "$url/v1", key: key.clone() }) }
+    for ep in tries {
+        match try Llm.get(ep, "/models") {
+            .Ok(body) => {
+                let models = chat_models(parse_models(body))
+                if models.len() > 0 { return SignIn { ep: ep.clone(), models } }
+            }
+            .Err(e) => if e.status != 404 && e.status != 405 { return refused(ep, e) },
+        }
+    }
+    SignIn { ep: first, warning: "it lists no models, so name one with /model <name>" }
+}
+
+/// Saves a working sign-in. The session moves to it when a model is picked, not before.
+pub fn Session.accept(mut s: Session, r: SignIn) -> str needs { std.sys.Fs } {
+    let local = find_provider(r.ep.name) is .Some(p) && p.env.len() == 0
+    if !local {
+        let kept = match load_vault(s.site.home) { .Ok(v) => v.clone(), .Err(why) => return why.clone() }
+        kept.retain { c => c.id != r.ep.name }
+        kept.push(Credential { id: r.ep.name.clone(), url: r.ep.url.clone(), key: r.ep.key.clone() })
+        if !save_vault(s.site.home, kept) { return "could not write ${vault_path(s.site.home)}" }
+        s.vault = kept
+    }
+    if s.ep.name == r.ep.name || s.ep.name.is_empty() { s.ep = r.ep.clone() }
+    ""
+}
+
+/// Forgets a saved key. Returns why it could not, or an empty string.
+pub fn Session.forget(mut s: Session, id: str) -> str needs { std.sys.Fs } {
+    let kept = match load_vault(s.site.home) { .Ok(v) => v.clone(), .Err(why) => return why.clone() }
+    kept.retain { c => c.id != id }
+    if !save_vault(s.site.home, kept) { return "could not write ${vault_path(s.site.home)}" }
+    s.vault = kept
+    if s.ep.name == id {
+        match s.endpoint(id) {
+            .Some(e) => s.ep = e.clone(),
+            .None => { s.ep = Endpoint { name: "", url: "", key: "" }; s.model = "" }
+        }
+    }
+    ""
+}
+
+pub fn Session.provider_rows(s: Session) -> Vec<ProviderRow> {
+    let out: Vec<ProviderRow> = []
+    for p in providers() {
+        let state = ""
+        if find_credential(s.vault, p.id) is .Some(_) { state = "✓ connected" } else if find_credential(s.env_keys, p.id) is .Some(c) { state = "key in ${c.url}" }
+        out.push(ProviderRow { id: p.id.clone(), label: p.label.clone(), state, keys_page: p.keys_page.clone(), local: p.env.len() == 0, saved: find_credential(s.vault, p.id) is .Some(_) })
+    }
+    for c in s.vault {
+        if find_provider(c.id) is .None { out.push(ProviderRow { id: c.id.clone(), label: c.id.clone(), state: "✓ connected", keys_page: "", local: false, saved: true, custom: true }) }
+    }
+    out
+}
+
+// ---- tests ----
+
+/// Hosts that behave like real ones: `good` keys work, OpenRouter's list is public, and one custom
+/// server only answers under `/v1`.
+priv layer Llm.Hosts: Llm {
+    fn complete(_ep: Endpoint, _body: str) -> Reply fails { LlmError, Stopped } { Reply {} }
+    fn get(ep: Endpoint, path: str) -> str fails { LlmError } {
+        let list = "{\"data\":[{\"id\":\"m1\"},{\"id\":\"text-embedding-3\"}]}"
+        if ep.url.contains("openrouter.ai") && path == "/models" { return list }
+        if ep.url.contains("localhost:8000") {
+            if ep.url.ends_with("/v1") { return list }
+            fail LlmError { class: .Environment, status: 404, message: "nope" }
+        }
+        if ep.url.contains("bare.test") { fail LlmError { class: .Environment, status: 404, message: "nope" } }
+        if ep.url.contains("down.test") { fail LlmError { class: .Recoverable, status: 0, message: "could not connect" } }
+        if ep.key != "good" { fail LlmError { class: .Environment, status: 401, message: "bad key" } }
+        list
+    }
+}
+
+test "keys are checked first, saved, and forgotten" {
+    provide { std.sys.MemFs, Llm.Hosts } {
+        let s = test_session()
+        let or = find_provider("openrouter") ?? providers()[0].clone()
+        assert try_provider(or, "wrong").bad_key
+        let r = try_provider(or, "good")
+        assert r.error.is_empty() && r.models.len() == 1
+        s.model = "old"
+        assert s.accept(r) == "" && s.ep.name == "t" && s.model == "old"
+        s.ep = s.endpoint("openrouter") ?? s.ep.clone()
+        assert match load_vault("/h") { .Ok(v) => v.len() == 1 && v[0].key == "good", .Err(_) => false }
+        // The environment's key takes over once the saved one is gone.
+        s.env_keys = [Credential { id: "openrouter", url: "OPENROUTER_API_KEY", key: "env" }]
+        assert s.connected()[0].key == "good"
+        assert s.forget("openrouter") == "" && s.ep.key == "env"
+        s.env_keys = []
+        assert s.forget("openrouter") == "" && s.ep.name == ""
+    }
+}
+
+test "custom addresses are forgiving" {
+    provide { std.sys.MemFs, Llm.Hosts } {
+        assert clean_url("localhost:8000/") == .Some("http://localhost:8000")
+        assert clean_url("https://a.test/v1/chat/completions") == .Some("https://a.test/v1")
+        assert clean_url("a.test/v1/models/") == .Some("https://a.test/v1")
+        for bad in ["", "ftp://a.test", "https://", "a b", "https://u:p@a.test"] { assert clean_url(bad) is .None }
+        let r = try_custom("http://localhost:8000", "")
+        assert r.ep.url == "http://localhost:8000/v1" && r.ep.name == "localhost:8000" && r.models.len() == 1
+        let bare = try_custom("https://bare.test/api", "k")
+        assert bare.error.is_empty() && !bare.warning.is_empty() && bare.ep.url == "https://bare.test/api"
+        let down = try_custom("https://down.test", "k")
+        assert !down.error.is_empty() && !down.bad_key
+        let s = test_session()
+        assert s.accept(r) == "" && s.endpoint("localhost:8000") is .Some(_)
+    }
+}
+
+test "pasted keys lose their wrapping and cannot add a header" {
+    assert clean_key(" \"sk-1\"\n") == .Some("sk-1")
+    assert clean_key("Bearer sk-1") == .Some("sk-1")
+    assert clean_key("a\nX-Evil: 1") is .None && clean_key("ключ") is .None
+}
+
+test "a damaged key file is never overwritten" {
+    provide { std.sys.MemFs, Llm.Hosts } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.write_text("/h/auth.json", "{oops")?
+        let s = test_session()
+        let r = try_custom("http://localhost:8000", "")
+        assert s.accept(r).contains("not valid JSON")
+        assert std.sys.Fs.read_text("/h/auth.json")? == "{oops"
+    }
+}
+
+test "the key file is private" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("hemo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = "${dir.path()}/state"
+        assert save_vault(home, [Credential { id: "a", url: "u", key: "k" }])
+        assert save_vault(home, [Credential { id: "b", url: "u", key: "k" }])
+        assert (std.sys.Fs.stat("$home/auth.json")?.mode & 0o777) == 0o600
+        assert (std.sys.Fs.stat(home)?.mode & 0o777) == 0o700
+        assert !std.sys.Fs.exists("$home/auth.json.new")?
+    }
+}

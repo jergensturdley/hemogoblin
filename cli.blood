@@ -1,0 +1,182 @@
+/// Command-line options, provider choice and the worker that runs jobs for either front end.
+namespace hemo
+
+@derive(cli.Command)
+@cli.Command(name: "hemo", about: "Hemogoblin, a terminal coding agent written in Blood")
+pub struct Options {
+    @cli.Command(short: "m", help: "Model to use", default: "")
+    model: str,
+    @cli.Command(short: "p", help: "Provider to use, such as openai, or a custom endpoint's host", default: "")
+    provider: str,
+    @cli.Command(help: "Any OpenAI-compatible base URL; its key comes from HEMO_KEY", default: "")
+    url: str,
+    @cli.Command(short: "d", help: "Project folder", default: ".")
+    dir: str,
+    @cli.Command(help: "Plain output, no interface: for scripts and pipes")
+    print: bool,
+    @cli.Command(help: "Run the task through the team pipeline")
+    team: bool,
+    @cli.Command(help: "Ask before calls at this risk or above: medium, high or critical", default: "high")
+    ask_at: str,
+    @cli.Command(help: "Steps before the conversation is compacted and continued", default: "100")
+    max_steps: u64,
+    @cli.Command(help: "Prompt tokens before the conversation is compacted", default: "120000")
+    context: u64,
+    @cli.Command(help: "Seconds between checks for new local models, 15 times that for hosted ones; 0 never", default: "20")
+    poll: u64,
+    @cli.Command(help: "Let sandboxed commands use the network")
+    net: bool,
+    @cli.Command(help: "Run commands without the sandbox; each one then needs approval")
+    no_sandbox: bool,
+    @cli.Command(help: "Do not write the HTML run report")
+    no_report: bool,
+    @cli.Command(help: "Keep every run report instead of only the last")
+    keep_reports: bool,
+    @cli.Command(help: "Turn animation off")
+    no_motion: bool,
+    @cli.Command(help: "Check the setup and exit")
+    doctor: bool,
+    @cli.Command(positional: true, help: "Task to start with")
+    task: Vec<str>,
+}
+
+pub struct BadOption { pub message: str }
+
+fn env_or(name: str) -> str needs { std.sys.Env } {
+    if name.is_empty() { return "" }
+    std.sys.Env.var(name) ?? ""
+}
+
+/// Flag, then saved choice, then the first provider with a key, then whichever local server answers.
+/// The result has no name when there is nothing to use yet.
+fn choose_endpoint(s: Session, o: Options, saved: Settings) -> Endpoint needs { Llm } fails { BadOption } {
+    if s.extra is .Some(e) { return e.clone() }
+    if !o.provider.is_empty() {
+        if s.endpoint(o.provider) is .Some(e) { return e.clone() }
+        if find_provider(o.provider) is .Some(p) { return Endpoint { name: p.id.clone(), url: p.url.clone(), key: "" } }
+        fail BadOption { message: "unknown provider ${o.provider}: run hemo and use /login to see them" }
+    }
+    if s.endpoint(saved.provider) is .Some(e) { return e.clone() }
+    let ready = s.connected()
+    if ready.len() > 0 { return ready[0].clone() }
+    for e in s.watched() { if (try Llm.get(e, "/models")) is .Ok(_) { return e.clone() } }
+    Endpoint { name: "", url: "", key: "" }
+}
+
+/// Whether the chosen provider still needs a key.
+pub fn Session.locked(s: Session) -> bool {
+    if !s.ep.key.is_empty() { return false }
+    match find_provider(s.ep.name) { .Some(p) => p.env.len() > 0, .None => s.ep.name.is_empty() }
+}
+
+pub fn parse_risk(s: str) -> Risk fails { BadOption } {
+    match s {
+        "medium" => .Medium,
+        "high" => .High,
+        "critical" => .Critical,
+        _ => fail BadOption { message: "--ask-at takes medium, high or critical" },
+    }
+}
+
+/// Resolves everything a session needs before the first turn.
+pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, Llm } fails { BadOption } {
+    let user_home = env_or("HOME")
+    if user_home.is_empty() { fail BadOption { message: "HOME is not set" } }
+    let home = env_or("HEMO_HOME")
+    if home.is_empty() { home = "$user_home/.hemogoblin" }
+    // Conversations are kept here, so only this user may look.
+    let _ = try std.sys.Fs.create_dir_mode(home, 0o700)
+    let workdir = std.sys.Fs.resolve(o.dir) catch { std.sys.IoError { .. } => fail BadOption { message: "no such folder: ${o.dir}" } }
+    let saved = load_settings(home)
+    let vault = match load_vault(home) { .Ok(v) => v.clone(), .Err(why) => fail BadOption { message: why.clone() } }
+    let site = Site {
+        workdir: workdir.clone(),
+        user_home: user_home.clone(),
+        home: home.clone(),
+        env: scrub_env(std.sys.inherited_env()),
+        sandboxed: !o.no_sandbox && sandbox_works(sandbox_profile(workdir, user_home, home, o.net)),
+        net: o.net,
+        codegraph: std.sys.Fs.exists("$workdir/.codegraph") ?? false,
+    }
+    let skills = find_skills(site)
+    let s = Session {
+        ep: Endpoint { name: "", url: "", key: "" }, model: "", site, skills, vault,
+        env_keys: env_credentials(),
+        ask_at: parse_risk(o.ask_at)?,
+        max_steps: std.num.max(o.max_steps, 1),
+        context_limit: std.num.max(o.context, 4000),
+        report: !o.no_report,
+        keep_reports: o.keep_reports,
+    }
+    let url = if !o.url.is_empty() { o.url.clone() } else if o.provider.is_empty() { saved.url.clone() } else { "" }
+    if !url.is_empty() {
+        let .Some(base) = clean_url(url) else { fail BadOption { message: "not a usable address: $url" } }
+        // Only a key meant for this address is sent to it.
+        let key = env_or("HEMO_KEY")
+        for c in s.vault { if key.is_empty() && c.url == base { key = c.key.clone() } }
+        s.extra = .Some(Endpoint { name: url_place(base), url: base, key })
+    }
+    s.ep = choose_endpoint(s, o, saved)?
+    let same = s.ep.name == saved.provider || (!saved.url.is_empty() && s.ep.url == saved.url)
+    s.model = if !o.model.is_empty() { o.model.clone() } else if same { saved.model.clone() } else { "" }
+    s
+}
+
+/// Prints as the turn runs. Questions and approvals have nobody to answer them, so the first gets
+/// its default and the second is refused.
+pub layer Hub.Plain: Hub needs { std.sys.Stdio } {
+    fn emit(move e: Event) {
+        match e {
+            .Text(text) => { let _ = try std.sys.Stdio.write_out(terminal.sanitize(text)) }
+            .ToolStart { name, target, .. } => std.sys.Stdio.eprintln("\n▸ $name ${terminal.sanitize(clip(target, 120))}"),
+            .ToolDone { ok, output, ms, added, removed, .. } => {
+                let edits = if added + removed > 0 { " +$added -$removed" } else { "" }
+                std.sys.Stdio.eprintln("${if ok { "✓" } else { "✗" }} ${fmt_ms(ms)}$edits")
+                if !ok { std.sys.Stdio.eprintln(terminal.sanitize(clip(output, 600))) }
+            }
+            .Note { text, .. } => std.sys.Stdio.eprintln("· ${terminal.sanitize(text)}"),
+            .Lane { role, status, .. } => if status == .Active { std.sys.Stdio.eprintln("\n─── $role ───") },
+            .TurnDone { digest, report } => {
+                std.sys.Stdio.eprintln("\n\n${plain_receipt(digest)}")
+                if !report.is_empty() { std.sys.Stdio.eprintln("report  file://$report") }
+            }
+            _ => {}
+        }
+    }
+    fn ask(_question: str, _options: Vec<str>, _free: bool) -> Option<str> { .None }
+    fn approve(name: str, _detail: str, risk: Risk) -> Verdict {
+        std.sys.Stdio.eprintln("· refused: $name is ${risk.label()} risk and nobody is here to approve it (see --ask-at)")
+        .Deny
+    }
+    fn cancelled() -> bool { false }
+}
+
+pub fn plain_receipt(d: Digest) -> str {
+    let s = "${d.status} · ${fmt_ms(d.ms)} · ${d.steps} steps · ${fmt_tokens(d.usage.prompt)} in ${fmt_tokens(d.usage.completion)} out"
+    for c in d.changes { s.push("\nfile    ${c.path} +${c.added} -${c.removed}${if c.deleted { " (deleted)" } else { "" }}") }
+    for c in d.commands { s.push("\nran     ${if c.ok { "✓" } else { "✗" }} ${clip(c.command.replace("\n", " ⏎ "), 100)}") }
+    for a in d.assumptions { s.push("\nassume  $a") }
+    s
+}
+
+pub fn doctor(s: Session) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Llm, Hub } {
+    let ok = true
+    let line = "Hemogoblin $VERSION\nproject   ${s.site.workdir}\n"
+    line.push("sandbox   ${if s.site.sandboxed { "on" } else { "OFF: every command that is not read-only needs approval" }}\n")
+    line.push("using     ${if s.ep.name.is_empty() { "no provider yet: run hemo and use /login" } else { "${s.ep.name} · ${if s.model.is_empty() { "no model chosen" } else { s.model.clone() }}" }}\n")
+    if s.ep.name.is_empty() { ok = false }
+    for e in s.watched() {
+        let label = "${e.name}${" ".repeat(12u64.saturating_sub(e.name.len()))}"
+        match try fetch_models(e) {
+            .Ok(m) => line.push("  ✓ $label ${m.len()} models\n"),
+            .Err(err) => {
+                if e.name == s.ep.name { ok = false }
+                line.push("  ✗ $label ${clip(err.message, 100)}\n")
+            }
+        }
+    }
+    line.push("git       ${if git_dirty(s.site) is .Some(_) { "repository" } else { "not a repository: command edits are tracked by scanning files" }}\n")
+    line.push("skills    ${s.skills.len()}\ncodegraph ${if s.site.codegraph { "indexed" } else { "no index" }}\n")
+    let _ = try std.sys.Stdio.write_out(line)
+    ok
+}

@@ -1,0 +1,264 @@
+/// The interface's side of signing in, and the model list the poller keeps fresh.
+namespace hemo
+
+/// The models one provider serves.
+pub struct Shelf {
+    pub provider: str
+    pub names: Vec<str>
+}
+
+const CUSTOM: str = "custom"
+
+fn missing(from: Vec<str>, other: Vec<str>) -> Vec<str> {
+    let have = Set.new<str>()
+    for o in other { let _ = have.insert(o.clone()) }
+    let out: Vec<str> = []
+    for f in from { if !have.contains(f) { out.push(f.clone()) } }
+    out
+}
+
+/// Puts a provider's current models on its shelf; returns what appeared and what went.
+fn Ui.shelve(mut u: Ui, provider: str, names: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let at = u.shelves.len()
+    for i in 0..u.shelves.len() { if u.shelves[i].provider == provider { at = i } }
+    let old: Vec<str> = if at < u.shelves.len() { u.shelves[at].names.clone() } else { [] }
+    let change = (missing(names, old), missing(old, names))
+    if names.len() == 0 {
+        u.shelves.retain { s => s.provider != provider }
+    } else if at < u.shelves.len() {
+        u.shelves[at].names = names.clone()
+    } else {
+        u.shelves.push(Shelf { provider: provider.clone(), names: names.clone() })
+    }
+    change
+}
+
+fn sample(names: Vec<str>) -> str {
+    let s = ""
+    for i in 0..std.num.min(names.len(), 3) {
+        if i > 0 { s.push(", ") }
+        s.push(names[i])
+    }
+    if names.len() > 3 { s.push(", …") }
+    s
+}
+
+pub fn Ui.model_count(u: Ui) -> u64 {
+    let n: u64 = 0
+    for s in u.shelves { n += s.names.len() }
+    n
+}
+
+pub fn Ui.on_catalog(mut u: Ui, provider: str, names: Vec<str>) {
+    let shown: Vec<str> = []
+    for n in names { shown.push(clean(n)) }
+    let (came, went) = u.shelve(provider, shown)
+    if came.len() + went.len() == 0 { return }
+    if u.settled {
+        let line = "⟳ $provider:"
+        if came.len() > 0 { line.push(" +${came.len()} (${sample(came)})") }
+        if went.len() > 0 { line.push(" −${went.len()} (${sample(went)})") }
+        u.news.push(line)
+    }
+    if u.modal is .Picker { what: .Model, .. } { u.refill_models() }
+}
+
+/// The first round decides what a new session opens with.
+pub fn Ui.on_polled(mut u: Ui) {
+    let first = !u.settled
+    u.settled = true
+    if u.running || !(u.modal is .None) { return }
+    if !u.want_models && !(first && u.model.is_empty()) { return }
+    u.want_models = false
+    if u.locked && !u.endpoint.is_empty() { u.login(u.endpoint.clone()) } else if u.model.is_empty() && u.model_count() == 1 {
+        u.jobs.push(.Model { provider: u.shelves[0].provider.clone(), name: u.shelves[0].names[0].clone(), save: false })
+    } else { u.open_models("") }
+}
+
+/// Says what changed, once nothing is running and no dialog is open.
+pub fn Ui.flush_news(mut u: Ui) {
+    if u.running || !(u.modal is .None) { return }
+    for n in std.mem.replace(mut u.news, []) { u.note(.Info, n) }
+}
+
+fn Ui.model_rows(u: Ui) -> (Vec<str>, Vec<str>) {
+    let items: Vec<str> = []
+    let values: Vec<str> = []
+    let wide: u64 = 0
+    for s in u.shelves { wide = std.num.max(wide, text_width(s.provider)) }
+    for s in u.shelves {
+        for n in s.names {
+            items.push("${s.provider}${" ".repeat(wide + 2 - text_width(s.provider))}$n")
+            values.push("${s.provider}\t$n")
+        }
+    }
+    (items, values)
+}
+
+/// Opens the model list, at `provider` or else at the current model.
+pub fn Ui.open_models(mut u: Ui, provider: str) {
+    let (items, values) = u.model_rows()
+    if items.len() == 0 {
+        if u.settled { u.login("") } else {
+            u.want_models = true
+            u.note(.Info, "looking for models…")
+        }
+        return
+    }
+    let at: u64 = 0
+    let current = "${u.endpoint}\t${u.model}"
+    let i = values.len()
+    while i > 0 {
+        i -= 1
+        if if provider.is_empty() { values[i] == current } else { values[i].starts_with("$provider\t") } { at = i }
+    }
+    u.open_modal(.Picker { what: .Model, title: "Models", items, values }, at)
+}
+
+/// Swaps in the new list under an open picker, keeping the highlighted model.
+fn Ui.refill_models(mut u: Ui) {
+    let held = ""
+    if u.modal is .Picker { items, values, .. } {
+        let shown = filtered(items, u.filter)
+        if u.sel < shown.len() { held = values[shown[u.sel]].clone() }
+    }
+    let (items, values) = u.model_rows()
+    let shown = filtered(items, u.filter)
+    u.sel = 0
+    for i in 0..shown.len() { if values[shown[i]] == held { u.sel = i } }
+    u.modal = .Picker { what: .Model, title: "Models", items, values }
+}
+
+/// Uses a model by name: the current provider's if it has it, else whichever does.
+pub fn Ui.use_model(mut u: Ui, name: str, save: bool) {
+    let from = ""
+    for s in u.shelves {
+        if contains_str(s.names, name) && (from.is_empty() || s.provider == u.endpoint) { from = s.provider.clone() }
+    }
+    u.jobs.push(.Model { provider: from, name: name.clone(), save })
+}
+
+// ---- signing in ----
+
+/// Asks the worker who is connected; the list, or `provider`'s key prompt, opens on the answer.
+pub fn Ui.login(mut u: Ui, provider: str) {
+    u.want_key = provider.clone()
+    u.jobs.push(.Providers(false))
+}
+
+pub fn Ui.on_providers(mut u: Ui, rows: Vec<ProviderRow>, forget: bool) {
+    u.providers = rows.clone()
+    let want = std.mem.replace(mut u.want_key, "")
+    if !want.is_empty() {
+        if want == CUSTOM { u.ask_address("") } else { u.ask_key(want) }
+        return
+    }
+    let items: Vec<str> = []
+    let values: Vec<str> = []
+    for r in rows {
+        if forget && !r.saved { continue }
+        let state = r.state.clone()
+        // A key in the environment has not been checked until models came back for it.
+        for s in u.shelves {
+            if s.provider == r.id { state = if r.local { "● running" } else if r.saved { "✓ connected" } else { "✓ ${r.state}" } }
+        }
+        items.push("${clean(r.label)}${" ".repeat(18u64.saturating_sub(text_width(r.label)))}$state")
+        values.push(r.id.clone())
+    }
+    if forget {
+        if items.len() == 0 { u.note(.Info, "no saved keys") } else { u.open_modal(.Picker { what: .Logout, title: "Forget a saved key", items, values }, 0) }
+        return
+    }
+    items.push("Custom endpoint   any OpenAI-compatible address")
+    values.push(CUSTOM.clone())
+    u.open_modal(.Picker { what: .Login, title: "Connect a provider", items, values }, 0)
+}
+
+fn Ui.open_prompt(mut u: Ui, move m: Modal, field: str) {
+    u.open_modal(move m, 0)
+    u.field = field.clone()
+    u.prompt_error = ""
+}
+
+pub fn Ui.ask_key(mut u: Ui, id: str) {
+    if id == CUSTOM { u.ask_address(""); return }
+    for r in u.providers {
+        if r.id != id { continue }
+        if r.local {
+            u.note(.Info, "checking ${r.label}…")
+            u.jobs.push(.SignIn { provider: id.clone(), url: "", key: "" })
+            return
+        }
+        u.key_url = ""
+        let hint = if r.custom { "Leave it empty if the server needs none." } else if r.state.is_empty() { "Paste your key. It is checked, then saved for next time." } else { "Already connected. Paste a new key to replace it." }
+        u.open_prompt(.Prompt { id: id.clone(), title: "${clean(r.label)} · API key", hint, link: r.keys_page.clone(), secret: true }, "")
+        return
+    }
+    u.note(.Warn, "no provider called $id · /login lists them")
+}
+
+fn Ui.ask_address(mut u: Ui, typed: str) {
+    u.open_prompt(.Prompt { id: CUSTOM, title: "Custom endpoint · 1 of 2 · address", hint: "For example localhost:8000 or https://llm.example.com/v1", link: "", secret: false }, typed)
+}
+
+pub fn Ui.prompt_key(mut u: Ui, code: u32, mods: u8) {
+    if u.busy { return }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'u' { u.field = ""; return }
+    if ctrl && code == 'o' {
+        if u.modal is .Prompt { link, .. } { if !link.is_empty() { u.jobs.push(.Open(link.clone())) } }
+        return
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if !u.field.is_empty() { u.field = u.field[0..u.field.floor_char_boundary(u.field.len() - 1)].clone() }
+        return
+    }
+    if code == terminal.KEY_ENTER { u.prompt_done(); return }
+    if code >= 32 && code < 0xE000 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 { u.field.push(std.text.from_scalar(code)) }
+}
+
+fn Ui.prompt_done(mut u: Ui) {
+    let (id, secret) = match u.modal { .Prompt { id, secret, .. } => (id.clone(), secret), _ => return }
+    if !secret {
+        let .Some(url) = clean_url(u.field) else {
+            u.prompt_error = "that is not an http or https address"
+            return
+        }
+        u.open_prompt(.Prompt { id: CUSTOM, title: "Custom endpoint · 2 of 2 · API key", hint: "For ${url_place(url)}. Leave it empty if the server needs none.", link: "", secret: true }, "")
+        u.key_url = url
+        return
+    }
+    let typed = std.mem.replace(mut u.field, "")
+    let .Some(key) = clean_key(typed) else {
+        u.prompt_error = "a key has no spaces or special characters"
+        return
+    }
+    let optional = id == CUSTOM
+    for r in u.providers { if r.id == id && r.custom { optional = true } }
+    if key.is_empty() && !optional {
+        u.prompt_error = "paste the key first"
+        return
+    }
+    u.prompt_error = ""
+    u.busy = true
+    u.jobs.push(.SignIn { provider: id, url: u.key_url.clone(), key })
+}
+
+pub fn Ui.on_signed_in(mut u: Ui, provider: str, names: Vec<str>, text: str) {
+    u.busy = false
+    u.modal = .None
+    let _ = u.shelve(provider, names)
+    u.note(.Good, "connected to $provider · ${if text.is_empty() { "${names.len()} models" } else { text.clone() }}")
+    if names.len() > 0 && !(u.endpoint == provider && !u.model.is_empty()) { u.open_models(provider) }
+}
+
+pub fn Ui.on_sign_in_failed(mut u: Ui, error: str, bad_key: bool) {
+    let was_busy = u.busy
+    u.busy = false
+    if error.ends_with(STOPPED) { return }
+    let id = match u.modal { .Prompt { id, .. } => id.clone(), _ => "" }
+    if !was_busy || id.is_empty() { u.note(.Bad, error); return }
+    // A wrong address is fixed on the first page, a wrong key on this one.
+    if id == CUSTOM && !bad_key { u.ask_address(u.key_url.clone()) }
+    u.prompt_error = clean(error)
+}

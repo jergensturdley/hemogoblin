@@ -1,0 +1,176 @@
+/// Running commands: the macOS sandbox profile, timeouts, output caps and cancellation.
+namespace hemo
+
+const MAX_OUTPUT: u64 = 40_000
+
+pub struct RunResult {
+    pub code: i64
+    pub output: str
+    pub timed_out: bool = false
+    pub stopped: bool = false
+}
+
+pub fn RunResult.ok(r: RunResult) -> bool { r.code == 0 && !r.timed_out && !r.stopped }
+
+/// A path as a sandbox-profile string literal.
+fn sb_quote(p: str) -> str { "\"${p.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// Reads are open except for credential stores, the Keychain service and Hemogoblin's own keys; writes stay in the project and temp folders; git
+/// hooks and config stay read-only because git would run them outside the sandbox.
+pub fn sandbox_profile(workdir: str, user_home: str, home: str, net: bool) -> str {
+    let p = "(version 1)(deny default)(allow process-exec)(allow process-fork)(allow signal (target same-sandbox))(allow sysctl-read)(allow mach-lookup)(allow ipc-posix-shm)(allow file-ioctl)(allow file-read*)"
+    p.push("(deny file-read*")
+    for d in ["/.ssh", "/.aws", "/.gnupg", "/.kube", "/.docker/config.json", "/.netrc", "/.config/gh", "/Library/Keychains"] {
+        p.push(" (subpath ${sb_quote("$user_home$d")})")
+    }
+    p.push(" (literal ${sb_quote("$home/auth.json")}) (literal ${sb_quote("$home/auth.json.new")})")
+    p.push(")(allow file-write* (subpath ${sb_quote(workdir)}) (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/dev\"))")
+    p.push("(deny file-write* (subpath ${sb_quote("$workdir/.git/hooks")}) (literal ${sb_quote("$workdir/.git/config")}) (subpath ${sb_quote(home)}))")
+    p.push("(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\"))")
+    p.push(if net { "(allow network*)" } else { "(deny network*)" })
+    p
+}
+
+/// Whether `sandbox-exec` accepts the real profile here, tried rather than assumed.
+pub fn sandbox_works(profile: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/sandbox-exec")
+    c.args = ["-p", profile.clone(), "/usr/bin/true"]
+    c.timeout_ns = 5_000_000_000
+    (try std.sys.run_bytes(c, 4096)) is .Ok(_) && sandbox_status(c)
+}
+
+fn sandbox_status(c: std.sys.Command) -> bool needs { std.sys.Process } {
+    let r = try std.sys.run_bytes(c, 4096)
+    match r { .Ok(o) => o.status is .Code(0), .Err(_) => false }
+}
+
+/// The model's shell must not see the keys this process was started with.
+pub fn scrub_env(env: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in env {
+        let name = std.text.upper(e.split("=")[0])
+        let secret = false
+        for k in ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"] { if name.contains(k) { secret = true } }
+        if !secret { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Runs its arguments with a watcher beside them. The watcher blocks on stdin, a pipe this process
+/// holds open, so it wakes when this process is gone, even by `kill -9`, and takes the group down.
+const TETHER: str = """
+exec 3<&0
+(read -r _ <&3; kill -9 0) >/dev/null 2>&1 &
+w=$$!
+"$$@" 3<&- </dev/null
+s=$$?
+kill $$w 2>/dev/null
+wait $$w 2>/dev/null
+exit $$s
+"""
+
+/// [[run_program]] for commands the model writes: they never outlive this process.
+pub fn run_tethered(program: str, args: Vec<str>, cwd: str, env: Vec<str>, timeout_ms: u64) -> RunResult needs { std.sys.Process, std.sys.Clock, Hub } {
+    let argv: Vec<str> = ["-c", TETHER, "sh", program.clone()]
+    for a in args { argv.push(a.clone()) }
+    launch("/bin/sh", argv, cwd, env, timeout_ms, .Pipe)
+}
+
+/// Runs a program with no stdin, merging stderr into stdout.
+pub fn run_program(program: str, args: Vec<str>, cwd: str, env: Vec<str>, timeout_ms: u64) -> RunResult needs { std.sys.Process, std.sys.Clock, Hub } {
+    launch(program, args, cwd, env, timeout_ms, .Null)
+}
+
+fn launch(program: str, args: Vec<str>, cwd: str, env: Vec<str>, timeout_ms: u64, stdin: std.sys.StdinMode) -> RunResult needs { std.sys.Process, std.sys.Clock, Hub } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    if env.len() > 0 { cmd.env = .Some(env.clone()) }
+    let opts = std.sys.SpawnOptions { stdin, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let spawned = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Err(e) => RunResult { code: 127, output: "could not start $program: $e" },
+        .Ok(child) => collect(move child, timeout_ms),
+    }
+}
+
+fn collect(move child: std.sys.IoChild, timeout_ms: u64) -> RunResult needs { std.sys.Process, std.sys.Clock, Hub } {
+    let clock = std.time.Timer.start()
+    let kept = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+    let dropped: u64 = 0
+    let ended = loop {
+        if Hub.cancelled() { break "stopped" }
+        if clock.elapsed_ms() > timeout_ms { break "timeout" }
+        chunk.clear()
+        let got = try child.read_stdout_within(mut chunk, 100_000_000)
+        match got {
+            .Ok(0) => break "",
+            .Ok(n) => {
+                let room = MAX_OUTPUT - kept.len()
+                let take = std.num.min(room, n)
+                kept.push_bytes(chunk.view_of()[0..take])
+                dropped += n - take
+            }
+            .Err(e) => if !(e.kind is .TimedOut) { break "read failed" },
+        }
+    }
+    let output = lossy(kept.view_of())
+    if dropped > 0 { output.push("\n…($dropped more bytes dropped)") }
+    if !ended.is_empty() {
+        std.sys.IoChild.abort(move child)
+        if ended == "timeout" { output.push("\n(killed after ${timeout_ms / 1000}s)") }
+        return RunResult { code: -1, output, timed_out: ended == "timeout", stopped: ended == "stopped" }
+    }
+    let code: i64 = match try std.sys.IoChild.close_exit(move child) {
+        .Ok(.Code(c)) => c.to_i64(),
+        .Ok(.Signal(n)) => 128 + n.to_i64(),
+        _ => -1,
+    }
+    RunResult { code, output }
+}
+
+test "child environments lose their secrets" {
+    let env = scrub_env(["PATH=/bin", "OPENAI_API_KEY=x", "gh_token=y", "HOME=/u"])
+    assert env.len() == 2 && env[0] == "PATH=/bin" && env[1] == "HOME=/u"
+}
+
+test "a quote in the project path cannot open the profile" {
+    let p = sandbox_profile("/w\") (allow default", "/u", "/u/h", false)
+    assert p.contains("(subpath \"/w\\\") (allow default\")")
+    assert p.contains("(deny network*)")
+}
+
+test "tethered commands keep their output, exit code and time limit" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Hub.Silent } {
+        let r = run_tethered("/bin/sh", ["-c", "echo hi; echo err >&2; exit 3"], "/", [], 5000)
+        assert r.code == 3 && r.output == "hi\nerr\n"
+        let slow = run_tethered("/bin/sh", ["-c", "echo a; sleep 5"], "/", [], 300)
+        assert slow.timed_out && slow.output.starts_with("a\n")
+        let big = run_tethered("/bin/sh", ["-c", "yes | head -c 200000"], "/", [], 5000)
+        assert big.ok() && big.output.contains("more bytes dropped") && big.output.len() < 41_000
+    }
+}
+
+test "the sandbox confines a real command" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Hub.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("hemo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let w = "$root/w"
+        // Not under the temp folders the profile allows, so the write is really refused.
+        let home = std.sys.Env.var("HOME") ?? "/"
+        std.sys.Fs.make_dir_all("$w/.git/hooks")?
+        std.sys.Fs.make_dir_all("$w/state")?
+        std.sys.write_text("$w/state/auth.json", "sekret")?
+        let profile = sandbox_profile(w, home, "$w/state", false)
+        let script = "echo in > in.txt; echo x > .git/hooks/h; echo x > $home/.hemo-sandbox-probe; ls $home/.ssh >/dev/null; cat state/auth.json; echo y > state/auth.json; mv state gone; security list-keychains; cat in.txt"
+        let r = run_tethered("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script], w, [], 5000)
+        assert r.output.ends_with("in\n")
+        assert !r.output.contains("sekret") && !r.output.contains("keychain-db")
+        assert std.sys.Fs.read_text("$w/state/auth.json")? == "sekret"
+        assert !std.sys.Fs.exists("$w/.git/hooks/h")?
+        assert !std.sys.Fs.exists("$home/.hemo-sandbox-probe")?
+    }
+}

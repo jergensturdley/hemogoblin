@@ -21,7 +21,7 @@ pub struct Block {
 }
 
 @derive(Copy, Eq)
-pub enum Pick { Model, Rewind, Replay, Login, Logout, Plugin }
+pub enum Pick { Model, Rewind, Replay, Login, Logout, Plugin, Effects }
 
 pub enum Modal {
     None
@@ -125,6 +125,9 @@ pub struct Ui {
     pub quiet: bool = false
     pub sidebar: bool = true
     pub motion: bool = true
+    /// Full effects: more movement and more measurements.
+    pub lively: bool = false
+    pub meters: Telemetry = Telemetry {}
     pub pulse: Pulse
     pub jobs: Vec<Job> = []
     pub answers: Vec<Answer> = []
@@ -155,7 +158,7 @@ pub fn commands() -> Vec<Command> {
         Command { name: "/plugins", args: "", about: "plugins from Claude Code, Codex and Pi" },
         Command { name: "/quiet", args: "", about: "hide or show the model's reasoning" },
         Command { name: "/sidebar", args: "", about: "hide or show the side panel" },
-        Command { name: "/motion", args: "", about: "animation on or off" },
+        Command { name: "/effects", args: "[off|calm|full]", about: "how much moves, and live measurements" },
         Command { name: "/new", args: "", about: "forget the conversation, keep the files" },
         Command { name: "/clear", args: "", about: "clear the screen" },
         Command { name: "/help", args: "", about: "keys and commands" },
@@ -170,6 +173,24 @@ pub fn Ui.command_at(u: Ui, at: u64) -> Command {
 }
 
 pub fn Ui.new(motion: bool) -> Ui { Ui { input: tui.TextInputState.multiline(), motion, pulse: Pulse.new(60) } }
+
+pub fn Ui.set_effects(mut u: Ui, e: Effects) {
+    u.motion = e != .Off
+    u.lively = e == .Full
+}
+
+pub fn Ui.effects(u: Ui) -> Effects { if u.lively { .Full } else if u.motion { .Calm } else { .Off } }
+
+fn Ui.choose_effects(mut u: Ui, text: str) {
+    let .Some(e) = parse_effects(text) else {
+        let items: Vec<str> = ["full   blood flow, glowing text, live gauges for speed and time", "calm   the standard look", "off    nothing moves"]
+        u.open_modal(.Picker { what: .Effects, title: "Effects", items, values: ["full", "calm", "off"] }, match u.effects() { .Full => 0, .Calm => 1, .Off => 2 })
+        return
+    }
+    u.set_effects(e)
+    u.jobs.push(.Effects(text.clone()))
+    u.note(.Info, "effects: $text")
+}
 
 fn Ui.push(mut u: Ui, move kind: Kind) { u.blocks.push(Block { kind: move kind }) }
 
@@ -233,13 +254,15 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
             u.rows = []
             u.lanes = []
             u.scroll = 0
+            u.meters.begin(u.now)
             let _ = team
         }
-        .Step { current, .. } => { u.step = current; u.streaming = false }
-        .Text(text) => u.hear(clean(text), false),
-        .Think(text) => u.hear(clean(text), true),
+        .Step { current, .. } => { u.step = current; u.streaming = false; u.meters.ask(u.now) }
+        .Text(text) => { u.meters.answer(.Write, text.len(), u.now); u.hear(clean(text), false) }
+        .Think(text) => { u.meters.answer(.Think, text.len(), u.now); u.hear(clean(text), true) }
         .ToolStart { id, name, target, .. } => {
             u.streaming = false
+            u.meters.answer(.Tool, 0, u.now)
             u.rows.push(Row { id: id.clone(), name: name.clone(), running: true, ok: true, ms: 0, since: u.now })
             u.push(.Tool { id: id.clone(), name: clean(name), target: clean(target), running: true, ok: true, ms: 0, added: 0, removed: 0, output: "", diff: "" })
         }
@@ -253,11 +276,15 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
         .Lane { role, status, tokens } => u.lane(role, status, tokens),
         .Sandbox { .. } => {}
         .Ask { question, options, .. } => {
+            u.meters.enter(.You, u.now)
             let shown: Vec<str> = []
             for o in options { shown.push(clean(o)) }
             u.put(.Ask { question: clean(question), options: shown }, 0)
         }
-        .Approve { name, detail, risk } => u.put(.Approve { name: clean(name), detail: clean(detail), risk }, if risk == .Critical { 2 } else { 0 }),
+        .Approve { name, detail, risk } => {
+            u.meters.enter(.You, u.now)
+            u.put(.Approve { name: clean(name), detail: clean(detail), risk }, if risk == .Critical { 2 } else { 0 })
+        }
         .Catalog { provider, names } => u.on_catalog(provider, names),
         .Polled => u.on_polled(),
         .Providers { rows, forget } => u.on_providers(rows, forget),
@@ -299,6 +326,7 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
         }
         .TurnDone { digest, report } => {
             if digest.status == "failed" { u.flat_until = u.now + 3000 }
+            u.meters.finish(digest.status == "done", u.now)
             if !u.replaying { u.digests.push(digest.clone()) }
             u.push(.Receipt { digest: digest.clone(), report: report.clone() })
         }
@@ -343,6 +371,9 @@ fn Ui.hear(mut u: Ui, text: str, think: bool) {
 }
 
 fn Ui.tool_done(mut u: Ui, id: str, name: str, ok: bool, output: str, ms: u64, added: u64, removed: u64, diff: str) {
+    u.meters.tool = id.clone()
+    u.meters.tool_at = u.now
+    u.meters.tool_ok = ok
     for r in mut u.rows {
         if r.id == id && r.running {
             r.running = false
@@ -487,7 +518,9 @@ fn Ui.command(mut u: Ui, text: str) {
         }
         "/permissions" => u.toggle_skip(),
         "/sidebar" => u.sidebar = !u.sidebar,
-        "/motion" => u.motion = !u.motion,
+        "/effects" => u.choose_effects(rest),
+        // Its old name.
+        "/motion" => u.choose_effects(if u.motion { "off" } else { "calm" }),
         "/new" => { u.blocks = []; u.digests = []; u.prompts = []; u.goal = ""; u.jobs.push(.Fresh) }
         "/clear" => u.blocks = [],
         "/help" => u.open_modal(.Help, 0),
@@ -756,6 +789,7 @@ pub fn Ui.choose(mut u: Ui, at: u64) {
                     if parts.len() == 2 { u.jobs.push(.Model { provider: parts[0].clone(), name: parts[1].clone(), save: false }) }
                 }
                 .Plugin => u.show_plugin(value),
+                .Effects => u.choose_effects(value),
                 .Login => u.ask_key(value),
                 .Logout => u.jobs.push(.SignOut(value)),
                 .Rewind => u.jobs.push(.Rewind(std.num.parse_u64(value) ?? 0)),

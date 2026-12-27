@@ -154,6 +154,26 @@ fn Ui.lay_out(mut u: Ui, width: u64) -> u64 {
     total
 }
 
+/// The line as the moment calls for it: hot where text is arriving, lit where a tool works or a
+/// result just came in.
+fn Ui.lit(u: Ui, b: Block, k: u64, last: bool) -> Option<Line> {
+    if !u.lively { return .None }
+    match b.kind {
+        .Agent(_) => if last && u.streaming && k + 1 == b.lines.len() { .Some(cooling(b.lines[k], fade(u.now, u.meters.text_at, 900))) } else { .None },
+        .Tool { id, running, .. } => {
+            if k != 1 { return .None }
+            if running { return .Some(shimmer(b.lines[k], u.now)) }
+            let left = if id == u.meters.tool { fade(u.now, u.meters.tool_at, 700) } else { 0.0 }
+            if left > 0.0 { .Some(sweep(b.lines[k], if u.meters.tool_ok { GREEN } else { BLOOD }, left)) } else { .None }
+        }
+        .Receipt { .. } => {
+            let left = if last { fade(u.now, u.meters.done_at, 900) } else { 0.0 }
+            if left > 0.0 { .Some(sweep(b.lines[k], 0xFFFFFF, left)) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
 fn draw_line(mut v: tui.View<Msg>, l: Line, w: u64) {
     v.rich(row_of(w, l.fill)) { mut v =>
         for s in l.segs {
@@ -186,7 +206,10 @@ fn transcript(mut u: Ui, mut v: tui.View<Msg>, w: u64, h: u64) {
                             .Some((from, to)) if at + k >= from.line && at + k <= to.line => {
                                 draw_line(mut v, mark_line(b.lines[k], if at + k == from.line { from.col } else { 0 }, if at + k == to.line { to.col } else { ENDLESS }), inner)
                             }
-                            _ => draw_line(mut v, b.lines[k], inner),
+                            _ => match u.lit(b, k, i + 1 == u.blocks.len()) {
+                                .Some(l) => draw_line(mut v, l, inner),
+                                .None => draw_line(mut v, b.lines[k], inner),
+                            },
                         }
                     }
                 }
@@ -312,9 +335,21 @@ fn sidebar(mut u: Ui, mut v: tui.View<Msg>, h: u64) {
             v.spacer(.Fixed(1), .Fixed(1))
             left -= 4
         }
+        if u.lively { left -= std.num.min(left, vitals(u, mut v, left)) }
         if left > 6 {
-            heading(mut v, "CONTEXT", "${fmt_tokens(last_prompt)} / ${fmt_tokens(u.context)}")
-            v.rich(row_of(SIDE - 4, PANEL)) { mut v => meter(mut v, SIDE - 4, last_prompt.to_f64() / u.context.to_f64(), BLOOD) }
+            let now_in = if u.lively { u.meters.context.to_u64() } else { last_prompt }
+            heading(mut v, "CONTEXT", "${fmt_tokens(now_in)} / ${fmt_tokens(u.context)}")
+            if u.lively {
+                vial(mut v, SIDE - 4, u.meters.context / u.context.to_f64(), u.now, u.meters.level)
+                left -= 1
+                // Worth saying only once it is close.
+                if steps_left(u.prompts, u.context) is .Some(n) && n <= 25 {
+                    v.text(if n == 0 { "full: compacts at the next step" } else { "about $n more steps fit" }, tui.TextOptions { foreground: ink(if n < 5 { AMBER } else { FAINT }) })
+                    left -= 1
+                }
+            } else {
+                v.rich(row_of(SIDE - 4, PANEL)) { mut v => meter(mut v, SIDE - 4, last_prompt.to_f64() / u.context.to_f64(), BLOOD) }
+            }
             left -= 3
             if u.prompts.len() > 1 && left > 4 {
                 let peak: u64 = 1
@@ -375,7 +410,7 @@ fn header(u: Ui, mut v: tui.View<Msg>, w: u64) {
     let room = w.saturating_sub(6 + text_width(right))
     v.rich(row_of(w, PANEL)) { mut v =>
         v.span(" HEMO ", strong(0xFFFFFF, 0xB4061E))
-        wave(mut v, room, if u.motion { u.now } else { 0 }, u.running, PANEL)
+        if u.lively { vessel(mut v, u.meters, room, u.now, PANEL) } else { wave(mut v, room, if u.motion { u.now } else { 0 }, u.running, PANEL) }
         v.span(right, style(DIM, PANEL))
     }
 }
@@ -462,6 +497,7 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
         }
         .Approve { name, detail, risk } => {
             let edge = if risk == .Critical { BLOOD } else { AMBER }
+            if u.lively { edge = mix(edge, 0xFFFFFF, (sin(u.now.to_f64() / 260.0) + 1.0) / 5.0) }
             dialog(mut v, w, "Allow $name?  ${risk.label()} risk", edge) { mut v =>
                 let lines: Vec<Line> = []
                 for l in detail.split("\n") { lines.append_move(wrap_code(highlight(l, Pen { bg: BG }), inner, seg(" ", Pen { bg: BG }))) }
@@ -589,6 +625,9 @@ pub fn draw(mut u: Ui, mut v: tui.View<Msg>) {
         v.text("Hemogoblin needs at least 40 x 12 cells", tui.TextOptions { foreground: ink(BLOOD) })
         return
     }
+    // A question that was answered hands the time back to the tool.
+    if u.meters.phase == .You && !(u.modal is .Approve { .. } | .Ask { .. } | .Skip) { u.meters.enter(.Tool, u.now) }
+    u.meters.tick(u.now, if u.prompts.len() > 0 { u.prompts[u.prompts.len() - 1] } else { 0 }, u.lively)
     let side = u.sidebar && cols >= 100
     let main = if side { cols - SIDE } else { cols }
     let menu = u.palette()
@@ -606,6 +645,8 @@ pub fn draw(mut u: Ui, mut v: tui.View<Msg>) {
                 if menu_rows > 0 { palette_view(u, menu, mut v, main, menu_rows) }
                 status(mut u, mut v, main)
                 let edge = if u.running { mix(DEEP, BLOOD, (sin(u.now.to_f64() / 300.0) + 1.0) / 2.0) } else { EDGE }
+                // A sent message leaves with a flash.
+                if u.lively { edge = mix(edge, 0xFFD9DC, fade(u.now, u.meters.sent_at, 500)) }
                 u.prompt = Place { x: 2, y: rows - typed - 1, w: main - 4, h: typed, first: u.prompt.first, lines: shown.len() }
                 prompt_box(mut u, mut v, shown, main, if u.motion { edge } else { EDGE })
             }
@@ -644,6 +685,33 @@ test "the welcome screen, a turn and its receipt all draw" {
     draw_app(mut a, mut u)
     assert a.contains("new()") && a.contains("+1 -1") && a.contains("done · 1.5s") && a.contains("1 call")
     assert !u.running && u.digests.len() == 1
+}
+
+test "full effects add live gauges, and any level can be picked and kept" {
+    let u = demo_ui()
+    u.submit("/effects full")
+    assert u.lively && u.motion && u.jobs.len() == 1 && u.jobs[0] is .Effects(level) && level == "full"
+    let a = tui.TestApp.new<Msg>(120, 50)
+    draw_app(mut a, mut u)
+    u.event(.TurnStart { task: "go", team: false })
+    u.event(.Step { current: 1, max: 9 })
+    for i in 0..12u64 {
+        a.tick(200_000_000)
+        draw_app(mut a, mut u)
+        u.event(.Text("words that arrive one after another "))
+    }
+    u.event(.ToolStart { id: "1", name: "run_bash", target: "make", args: "" })
+    for n in [100u64, 300, 500] { u.event(.Tokens(Usage { prompt: n, completion: 5 })) }
+    a.tick(400_000_000)
+    draw_app(mut a, mut u)
+    assert a.contains("FLOW") && a.contains("tok/s") && a.contains("TIME") && a.contains("first token") && a.contains("write")
+    assert a.contains("more steps fit") && a.contains("words that arrive") && a.contains("run_bash")
+    u.submit("/effects")
+    assert u.modal is .Picker { what: .Effects, .. } && u.sel == 0
+    u.choose(2)
+    assert !u.lively && !u.motion
+    draw_app(mut a, mut u)
+    assert !a.contains("FLOW")
 }
 
 test "typing, commands and the approval dialog" {
@@ -829,6 +897,35 @@ test "every size draws without a trap" {
         draw_app(mut a, mut u)
         u.input.set_text("/")
         draw_app(mut a, mut u)
+        assert a.contains("HEMO")
+    }
+}
+
+test "the gauges fit panels of every height, in and between turns" {
+    for rows in 12..62u16 {
+        let u = demo_ui()
+        u.set_effects(.Full)
+        let a = tui.TestApp.new<Msg>(104, rows)
+        draw_app(mut a, mut u)
+        u.event(.TurnStart { task: "go", team: true })
+        for i in 0..9u64 {
+            a.tick(700_000_000)
+            draw_app(mut a, mut u)
+            u.event(.Step { current: i, max: 9 })
+            a.tick(300_000_000)
+            draw_app(mut a, mut u)
+            u.event(.Think("hm "))
+            u.event(.Text("日本語 text "))
+            u.event(.Lane { role: "role$i", status: .Active, tokens: 0 })
+            u.event(.ToolStart { id: "$i", name: "run_bash", target: "x", args: "" })
+            draw_app(mut a, mut u)
+            u.event(.ToolDone { id: "$i", name: "run_bash", ok: i % 2 == 0, output: "y", ms: 40, added: 0, removed: 0, diff: "" })
+            // Past the limit, too: a provider may count more than the panel expects.
+            u.event(.Tokens(Usage { prompt: i * 180, completion: 4 }))
+        }
+        u.event(.TurnDone { digest: Digest { goal: "go", status: "failed" }, report: "" })
+        u.event(.Idle)
+        for _ in 0..8u64 { a.tick(150_000_000); draw_app(mut a, mut u) }
         assert a.contains("HEMO")
     }
 }

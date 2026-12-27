@@ -39,6 +39,7 @@ pub fn main() -> u8 {
         try {
             let o = cli.parse<Options>(std.os.args())?
             let _ = parse_risk(o.ask_at)?
+            if !o.effects.is_empty() && parse_effects(o.effects) is .None { fail BadOption { message: "--effects takes off, calm or full" } }
             let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
             if o.print || o.doctor || !tty { run_plain(o)? } else { run_ui(o)? }
         } catch {

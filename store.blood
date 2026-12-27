@@ -7,6 +7,8 @@ pub struct Settings {
     pub provider: str = ""
     pub url: str = ""
     pub model: str = ""
+    /// `off`, `calm` or `full`; empty is calm.
+    pub effects: str = ""
 }
 
 pub fn load_settings(home: str) -> Settings needs { std.sys.Fs } {

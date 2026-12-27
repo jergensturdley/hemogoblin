@@ -209,6 +209,8 @@ pub enum Job {
     Net { on: bool }
     Skills
     Plugins
+    /// Remembers how much moves.
+    Effects { level: str }
     /// `what` is `on`, `off` or `trust`.
     SetPlugin { id: str, what: str }
     Report

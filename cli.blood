@@ -34,7 +34,9 @@ pub struct Options {
     no_report: bool,
     @cli.Command(help: "Keep every run report instead of only the last")
     keep_reports: bool,
-    @cli.Command(help: "Turn animation off")
+    @cli.Command(help: "How much moves: off, calm or full; without it, what /effects saved", default: "")
+    effects: str,
+    @cli.Command(help: "The same as --effects off")
     no_motion: bool,
     @cli.Command(help: "Check the setup and exit")
     doctor: bool,

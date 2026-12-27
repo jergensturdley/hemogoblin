@@ -1,0 +1,368 @@
+/// What the interface measures while a turn runs, and the livelier drawings made from it. Every number
+/// comes from events as they arrive; nothing here is asked of the model or the provider.
+namespace hemo
+
+/// How much moves: nothing, the standard look, or everything.
+@derive(Copy, Eq)
+pub enum Effects { Off, Calm, Full }
+
+pub fn Effects.label(e: Effects) -> str { match e { .Off => "off", .Calm => "calm", .Full => "full" } }
+
+pub fn parse_effects(s: str) -> Option<Effects> {
+    match s { "off" => .Some(.Off), "calm" => .Some(.Calm), "full" => .Some(.Full), _ => .None }
+}
+
+/// What a turn is doing right now.
+@derive(Copy, Eq)
+pub enum Phase { Rest, Wait, Think, Write, Tool, You }
+
+const PHASES: [str; 5] = ["wait", "think", "write", "tools", "you"]
+
+priv fn phase_color(i: u64) -> u32 { match i { 0 => STEEL, 1 => DEEP_TEXT, 2 => BLOOD, 3 => AMBER, _ => GREEN } }
+
+const BUCKET_MS: u64 = 500
+const BUCKETS: u64 = 60
+
+pub struct Telemetry {
+    pub phase: Phase = .Rest
+    pub since: u64 = 0
+    /// Milliseconds in each phase of this turn, in the order of `PHASES`.
+    pub spent: Vec<u64> = [0, 0, 0, 0, 0]
+    /// When the current step's request went out; 0 once something came back.
+    pub asked_at: u64 = 0
+    /// How long the newest request took to say anything.
+    pub first_ms: u64 = 0
+    /// Tokens a second, one value for every half second.
+    pub rates: Vec<u64> = []
+    pub bucket_at: u64 = 0
+    pub bucket_bytes: u64 = 0
+    pub peak: u64 = 0
+    pub sent_at: u64 = 0
+    pub text_at: u64 = 0
+    pub done_at: u64 = 0
+    pub done_ok: bool = true
+    /// The tool that finished last, whose line glows for a moment.
+    pub tool: str = ""
+    pub tool_at: u64 = 0
+    pub tool_ok: bool = true
+    /// These glide towards the real values.
+    pub context: f64 = 0.0
+    pub level: f64 = 0.0
+    /// How far the blood has flowed, in dots.
+    pub flow: f64 = 0.0
+    pub ticked: u64 = 0
+}
+
+pub fn Telemetry.enter(mut t: Telemetry, p: Phase, now: u64) {
+    let at: u64 = match t.phase { .Rest => 9, .Wait => 0, .Think => 1, .Write => 2, .Tool => 3, .You => 4 }
+    if at < 5 { t.spent[at] += now.saturating_sub(t.since) }
+    t.phase = p
+    t.since = now
+}
+
+pub fn Telemetry.begin(mut t: Telemetry, now: u64) {
+    t.spent = [0, 0, 0, 0, 0]
+    t.phase = .Rest
+    t.first_ms = 0
+    t.sent_at = now
+    t.enter(.Wait, now)
+}
+
+pub fn Telemetry.ask(mut t: Telemetry, now: u64) {
+    t.asked_at = now
+    t.enter(.Wait, now)
+}
+
+/// The model said something, or called a tool without a word.
+pub fn Telemetry.answer(mut t: Telemetry, p: Phase, bytes: u64, now: u64) {
+    if t.asked_at > 0 { t.first_ms = now.saturating_sub(t.asked_at) }
+    t.asked_at = 0
+    if t.phase != p { t.enter(p, now) }
+    t.bucket_bytes += bytes
+    if p == .Write { t.text_at = now }
+}
+
+pub fn Telemetry.finish(mut t: Telemetry, ok: bool, now: u64) {
+    t.enter(.Rest, now)
+    t.asked_at = 0
+    t.done_at = now
+    t.done_ok = ok
+}
+
+/// The time of each phase with the running one counted up to `now`.
+pub fn Telemetry.split(t: Telemetry, now: u64) -> Vec<u64> {
+    let c = t.clone()
+    c.enter(t.phase, now)
+    c.spent
+}
+
+/// Moves on to `now`. Drawing one frame twice changes nothing.
+pub fn Telemetry.tick(mut t: Telemetry, now: u64, context: u64, smooth: bool) {
+    let gap = now.saturating_sub(t.ticked)
+    if gap == 0 { return }
+    let fresh = t.ticked == 0
+    t.ticked = now
+    if fresh || now > t.bucket_at + BUCKET_MS * BUCKETS { t.bucket_at = now }
+    while t.bucket_at + BUCKET_MS <= now {
+        t.bucket_at += BUCKET_MS
+        // Four bytes a token, in half a second.
+        let rate = t.bucket_bytes / 2
+        t.bucket_bytes = 0
+        t.rates.push(rate)
+        t.peak = std.num.max(t.peak, rate)
+    }
+    if t.rates.len() > BUCKETS {
+        let kept: Vec<u64> = []
+        for i in (t.rates.len() - BUCKETS)..t.rates.len() { kept.push(t.rates[i]) }
+        t.rates = kept
+    }
+    let busy = match t.phase { .Rest => 0.15, .Wait => 0.45, .Think => 0.8, .Write => 1.0, .Tool => 0.7, .You => 0.3 }
+    let part = if smooth && !fresh { std.num.min(gap.to_f64() / 350.0, 1.0) } else { 1.0 }
+    t.level += (busy - t.level) * part
+    t.context += (context.to_f64() - t.context) * part
+    t.flow += std.num.min(gap, 400).to_f64() / 1000.0 * (3.0 + 32.0 * t.level)
+}
+
+/// From 1 just after `at` down to 0, `ms` later.
+pub fn fade(now: u64, at: u64, ms: u64) -> f64 {
+    if at == 0 || now < at || now >= at + ms { return 0.0 }
+    1.0 - (now - at).to_f64() / ms.to_f64()
+}
+
+// ---- drawings ----
+
+/// Blood cells running through the header. Tools add amber ones; the end of a turn sends a wave of
+/// green or white along with them.
+pub fn vessel<M>(mut v: tui.View<M>, t: Telemetry, cols: u64, now: u64, bg: u32) {
+    let d = Dots.new(cols, 1)
+    let wide = cols * 2
+    if wide == 0 { return }
+    let count = wide / 3
+    let sweep = fade(now, t.done_at, 900)
+    let front = (1.0 - sweep) * wide.to_f64()
+    for i in 0..count {
+        // More cells come out of the dark as things get busier.
+        let shine = std.num.clamp((t.level * 0.85 + 0.15) * count.to_f64() - i.to_f64(), 0.0, 1.0)
+        if shine <= 0.0 { continue }
+        let k = hash(i * 7 + 3)
+        let pace = 0.55 + (k % 10).to_f64() * 0.09
+        let x = ((k >> 8) % (wide * 16)).to_f64() / 16.0 + t.flow * pace
+        let at = x.to_u64() % wide
+        let lane = (k >> 24) % 4
+        let color = if t.phase == .Tool && k % 5 == 0 { AMBER } else if k % 11 == 0 { BONE } else { mix(DEEP, BLOOD, pace - 0.35) }
+        if sweep > 0.0 {
+            let far = std.f64.abs(at.to_f64() - front)
+            if far < 14.0 { color = mix(if t.done_ok { GREEN } else { 0xFFFFFF }, color, far / 14.0) }
+        }
+        let ink = mix(bg, color, shine)
+        d.dot(at, lane, ink)
+        d.dot((at + 1) % wide, lane, ink)
+    }
+    for i in 0..d.cols { v.span(if d.mask[i] == 0 { " " } else { std.text.from_scalar(terminal.braille_char(d.mask[i])) }, tui.Style { foreground: ink(d.color[i]), background: ink(bg) }) }
+}
+
+/// A vial lying on its side: how full the context is, with a surface that moves.
+pub fn vial<M>(mut v: tui.View<M>, cols: u64, part: f64, now: u64, busy: f64) {
+    let p = Pixels.new(cols, 4, RAISED)
+    let s = now.to_f64() / 1000.0
+    let edge = std.num.clamp(part, 0.0, 1.0) * cols.to_f64()
+    // Close to the limit the blood runs hot.
+    let hot = std.num.clamp((part - 0.7) / 0.3, 0.0, 1.0)
+    for y in 0..4u64 {
+        let slosh = if part > 0.0 && part < 1.0 { sin(s * (1.4 + busy * 3.0) + y.to_f64() * 0.9) * (0.4 + busy) } else { 0.0 }
+        for x in 0..cols {
+            let gap = edge + slosh - x.to_f64()
+            if gap <= 0.0 { continue }
+            let depth = mix(mix(0xD21A35, 0x7A0818, y.to_f64() / 3.0), mix(0xFFC04A, 0xE05A10, y.to_f64() / 3.0), hot)
+            let glint = sin(x.to_f64() * 0.5 - s * 2.0 + y.to_f64())
+            if glint > 0.9 { depth = mix(depth, 0xFFD9DC, (glint - 0.9) * 4.0) }
+            p.set(x, y, mix(RAISED, depth, gap))
+        }
+    }
+    p.draw(mut v)
+}
+
+/// Where the turn's time went, as one bar.
+pub fn split_bar<M>(mut v: tui.View<M>, spent: Vec<u64>, cols: u64, bg: u32) {
+    let total: u64 = 0
+    for ms in spent { total += ms }
+    let used: u64 = 0
+    let sum: u64 = 0
+    for i in 0..spent.len() {
+        sum += spent[i]
+        // Rounding the running sum keeps the bar exactly as long as the panel.
+        let to = if total == 0 { 0 } else { (sum * cols + total / 2) / total }
+        if to > used { v.span("▄".repeat(to - used), tui.Style { foreground: ink(phase_color(i)), background: ink(bg) }) }
+        used = to
+    }
+    if used < cols { v.span("▄".repeat(cols - used), tui.Style { foreground: ink(RAISED), background: ink(bg) }) }
+}
+
+/// Repaints a line cell by cell: `by` says what colour to lean to, and how far, for each cell.
+pub fn relight(l: Line, by: |u64| -> (u32, f64)) -> Line {
+    let out = Line { segs: [], fill: l.fill, gutter: l.gutter }
+    let at: u64 = 0
+    for s in l.segs {
+        let run = ""
+        let pen = s.pen
+        for c in s.text.chars() {
+            let one = std.text.from_scalar(c)
+            let (color, part) = by(at)
+            let to = Pen { fg: mix(s.pen.fg, color, part), bg: s.pen.bg, bold: s.pen.bold, dim: s.pen.dim, italic: s.pen.italic }
+            if to.fg != pen.fg && !run.is_empty() { out.segs.push(Seg { text: std.mem.replace(mut run, ""), pen }) }
+            pen = to
+            run.push(one)
+            at += text_width(one)
+        }
+        if !run.is_empty() { out.segs.push(Seg { text: run, pen }) }
+    }
+    out
+}
+
+pub fn line_width(l: Line) -> u64 {
+    let n: u64 = 0
+    for s in l.segs { n += text_width(s.text) }
+    n
+}
+
+/// Fresh text arrives hot and cools down behind the newest letter.
+pub fn cooling(l: Line, heat: f64) -> Line {
+    let w = line_width(l)
+    relight(l) { at =>
+        let back = (w - std.num.min(at + 1, w)).to_f64()
+        (0xFF8A95, std.num.clamp(1.0 - back / 18.0, 0.0, 1.0) * heat)
+    }
+}
+
+/// A light running along the line of a tool that is still working.
+pub fn shimmer(l: Line, now: u64) -> Line {
+    let head = (now / 28 % 90).to_f64()
+    relight(l) { at => (0xFFFFFF, std.num.clamp(1.0 - std.f64.abs(at.to_f64() - head) / 6.0, 0.0, 1.0) * 0.8) }
+}
+
+/// One sweep of `color` from left to right as `left` falls from 1 to 0.
+pub fn sweep(l: Line, color: u32, left: f64) -> Line {
+    let head = (1.0 - left) * (line_width(l) + 16).to_f64()
+    relight(l) { at => (color, std.num.clamp(1.0 - std.f64.abs(at.to_f64() - head) / 10.0, 0.0, 1.0)) }
+}
+
+// ---- the panel ----
+
+/// The live part of the side panel in full mode. Returns the rows it used.
+pub fn vitals(u: Ui, mut v: tui.View<Msg>, room: u64) -> u64 {
+    let w = SIDE - 4
+    let t: view Telemetry = u.meters
+    let used: u64 = 0
+    if room >= 5 && t.peak > 0 {
+        heading(mut v, "FLOW", "peak ${t.peak} tok/s")
+        area(mut v, t.rates, w, 2, t.peak, PANEL)
+        v.spacer(.Fixed(1), .Fixed(1))
+        used += 4
+    }
+    let spent = t.split(u.now)
+    let total: u64 = 0
+    for ms in spent { total += ms }
+    if room >= used + 6 && total > 0 {
+        heading(mut v, "TIME", if t.first_ms > 0 { "first token ${fmt_ms(t.first_ms)}" } else { "" })
+        v.rich(row_of(w, PANEL)) { mut v => split_bar(mut v, spent, w, PANEL) }
+        let shown = leading(spent, 4)
+        for row in 0..2u64 {
+            v.rich(row_of(w, PANEL)) { mut v =>
+                for k in (row * 2)..std.num.min(row * 2 + 2, shown.len()) {
+                    let i = shown[k]
+                    let part = "${(spent[i] * 100 + total / 2) / total}%"
+                    v.span("■ ", style(phase_color(i), PANEL))
+                    v.span("${PHASES[i]}${" ".repeat(6u64.saturating_sub(PHASES[i].len()))}${" ".repeat(4u64.saturating_sub(part.len()))}$part   ", style(DIM, PANEL))
+                }
+                if shown.len() <= row * 2 { v.span(" ", style(DIM, PANEL)) }
+            }
+        }
+        v.spacer(.Fixed(1), .Fixed(1))
+        used += 5
+    }
+    used
+}
+
+/// The places of the `most` largest values above zero, in their own order.
+priv fn leading(values: Vec<u64>, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..values.len() {
+        let above: u64 = 0
+        for j in 0..values.len() { if values[j] > values[i] || (values[j] == values[i] && j < i) { above += 1 } }
+        if values[i] > 0 && above < most { out.push(i) }
+    }
+    out
+}
+
+/// How many more steps fit at the pace of this conversation; `None` while that is unknown.
+pub fn steps_left(prompts: Vec<u64>, limit: u64) -> Option<u64> {
+    let n = prompts.len()
+    if n < 3 { return .None }
+    // Only the run since the last compaction says anything about growth.
+    let from = n - 1
+    while from > 0 && prompts[from - 1] <= prompts[from] && n - from < 12 { from -= 1 }
+    let steps = n - 1 - from
+    if steps < 2 { return .None }
+    let each = (prompts[n - 1] - prompts[from]) / steps
+    if each == 0 { return .None }
+    .Some(limit.saturating_sub(prompts[n - 1]) / each)
+}
+
+test "a turn's time is split by what it was doing" {
+    let t = Telemetry {}
+    t.begin(1000)
+    t.ask(1000)
+    t.answer(.Think, 40, 1400)
+    t.answer(.Write, 40, 1600)
+    t.answer(.Write, 40, 1700)
+    t.answer(.Tool, 0, 2000)
+    assert t.first_ms == 400
+    let s = t.split(2500)
+    assert s[0] == 400 && s[1] == 200 && s[2] == 400 && s[3] == 500 && s[4] == 0
+    // Looking does not change it.
+    assert t.split(2500)[3] == 500
+    t.ask(2500)
+    t.finish(true, 3000)
+    assert t.split(9000)[0] == 900
+}
+
+test "rates fill half-second buckets and values glide" {
+    let t = Telemetry {}
+    t.tick(1000, 0, true)
+    t.answer(.Write, 400, 1100)
+    t.tick(1500, 1000, true)
+    assert t.rates.len() == 1 && t.rates[0] == 200 && t.peak == 200
+    let near = t.context
+    t.tick(1500, 1000, true)
+    assert t.context == near
+    t.tick(1600, 1000, true)
+    assert t.context >= near && t.context <= 1000.0
+    for i in 0..200u64 { t.tick(2000 + i * 500, 1000, true) }
+    assert t.rates.len() == BUCKETS && t.context > 999.0
+    // Without motion the number is simply right.
+    t.tick(900_000, 50, false)
+    assert t.context == 50.0
+}
+
+test "light changes colours and never the text" {
+    let l = Line { segs: [seg("ab ", Pen { bold: true }), seg("世界 cd", Pen {})] }
+    for m in [cooling(l, 1.0), shimmer(l, 100), sweep(l, GREEN, 0.5)] {
+        let text = ""
+        for s in m.segs { text.push(s.text) }
+        assert text == "ab 世界 cd" && line_width(m) == line_width(l) && m.segs[0].pen.bold
+    }
+}
+
+test "the smallest share is the one left out" {
+    let l = leading([5, 1, 9, 5, 7], 4)
+    assert l.len() == 4 && l[0] == 0 && l[1] == 2 && l[2] == 3 && l[3] == 4
+    assert leading([0, 3, 0, 0, 0], 4).len() == 1
+}
+
+test "the forecast needs steady growth" {
+    assert steps_left([100, 200], 1000) is .None
+    assert (steps_left([100, 200, 300], 1000) ?? 0) == 7
+    // After a compaction the old growth does not count.
+    assert steps_left([500, 900, 100], 1000) is .None
+    assert steps_left([100, 100, 100], 1000) is .None
+}

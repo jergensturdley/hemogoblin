@@ -184,7 +184,11 @@ fn use_model(mut s: Session, provider: str, name: str, save: bool) needs { Hub, 
     // The first model anyone picks becomes the default, so the next start needs no questions.
     if !save && !load_settings(s.site.home).model.is_empty() { note(.Good, "using $name · ${s.ep.name}$size"); return }
     let by_url = s.extra is .Some(e) && e.name == s.ep.name && find_credential(s.vault, s.ep.name) is .None
-    let ok = save_settings(s.site.home, Settings { provider: if by_url { "" } else { s.ep.name.clone() }, url: if by_url { s.ep.url.clone() } else { "" }, model: name.clone() })
+    let kept = load_settings(s.site.home)
+    kept.provider = if by_url { "" } else { s.ep.name.clone() }
+    kept.url = if by_url { s.ep.url.clone() } else { "" }
+    kept.model = name.clone()
+    let ok = save_settings(s.site.home, kept)
     note(if ok { .Good } else { .Bad }, if ok { "using $name · ${s.ep.name}$size, now the default" } else { "could not save the default" })
 }
 
@@ -264,6 +268,11 @@ fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -
             let (level, text) = s.set_plugin(id, what)
             note(level, text)
             tell_extras(s)
+        }
+        .Effects(level) => {
+            let kept = load_settings(s.site.home)
+            kept.effects = level.clone()
+            if !save_settings(s.site.home, kept) { note(.Warn, "could not save the choice; it holds for this run") }
         }
         .Report => {
             let path = "${s.site.home}/last-run.html"
@@ -357,10 +366,12 @@ pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     // Unlike `stop`, which Esc sets, this one only goes up once.
     let closing = Shared.new_atomic<bool>(false)
     defer Shared.release_atomic(move closing)
-    let motion = !o.no_motion && std.sys.Env.var("NO_COLOR") is .None
-    let config = tui.RunConfig { title: "Hemogoblin", tick_ms: if motion { 80 } else { 250 } }
+    let still = o.no_motion || std.sys.Env.var("NO_COLOR") is .Some(_)
+    let level = if still { Effects.Off } else { parse_effects(if o.effects.is_empty() { load_settings(session.site.home).effects } else { o.effects.clone() }) ?? .Calm }
+    let config = tui.RunConfig { title: "Hemogoblin", tick_ms: if still { 250 } else { 80 } }
     let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-    let u = Ui.new(motion)
+    let u = Ui.new(level != .Off)
+    u.set_effects(level)
     u.queued = std.text.join(o.task, " ").trim()
     u.queued_team = o.team
     let waker = wake.waker()

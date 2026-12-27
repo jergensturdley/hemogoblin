@@ -60,7 +60,8 @@ Model lists refresh by themselves: local servers every 20 seconds, hosted ones e
 | `--net` | let sandboxed commands use the network |
 | `--no-sandbox` | no sandbox; every command that is not read-only then asks first |
 | `--no-plugins` | load nothing made for Claude Code, Codex or Pi |
-| `--no-motion` | no animation (`NO_COLOR` does this too) |
+| `--effects` | how much moves: `off`, `calm` (default) or `full`; `/effects` changes and remembers it |
+| `--no-motion` | the same as `--effects off` (`NO_COLOR` does this too) |
 | `--context` | cap on prompt tokens; by default the model's own limit is used |
 | `--max-steps`, `--no-report`, `--keep-reports` | limits and reports |
 
@@ -79,6 +80,17 @@ Type `/` for all commands, or `/help` for keys.
 Drag over the conversation or the prompt to select text; letting go copies it. Decoration stays out of the copy and wrapped lines come out whole. For the side panel and dialogs, use your terminal's own selection: hold Option in iTerm2, Fn in Terminal, or Shift in most others.
 
 The side panel is live data. The heartbeat speeds up with tokens per second and goes flat when a turn fails; bars show how long each tool took.
+
+`/effects full` adds more of both, movement and measurements:
+
+![Full effects: blood cells in the header, and gauges for speed, time and context](docs/img/full.png)
+
+- **Flow:** tokens per second over the last 30 seconds, with the peak. Speeds are estimated at four bytes a token.
+- **Time:** where the turn's time went: waiting for the model, thinking, writing, tools, or waiting for you. Next to it, how long the newest request took to its first token.
+- **Context:** a vial that fills, runs hot near the limit, and says when only a few steps still fit.
+- **Movement:** blood cells run through the header at the pace of the work, amber ones while a tool runs. New text arrives hot and cools, a working tool shimmers, and a finished one lights up green or red.
+
+It costs about as much CPU as the calm look, 1 to 2% of a core.
 
 ## Plugins
 
@@ -132,6 +144,7 @@ What does not work: Pi extensions, OpenCode plugins and Claude Code mods, which 
 | `plugins.blood`, `hooks.blood`, `mcp.blood` | finding plugins, skills and commands; running hooks; MCP servers |
 | `ui.blood`, `view.blood`, `host.blood` | interface state, drawing, terminal loop and threads |
 | `select.blood` | mouse selection, the clipboard, prompt wrapping |
+| `telemetry.blood` | what a turn is measured by, and the full effects |
 | `gfx.blood`, `layout.blood` | pixels, braille plots; markdown and code layout |
 
 ```sh

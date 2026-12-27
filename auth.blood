@@ -136,7 +136,7 @@ pub fn clean_url(raw: str) -> Option<str> {
     for b in bs { if b <= ' ' || b > '~' { return .None } }
     if !u.contains("://") {
         let local = "http://$u"
-        u = if is_loopback(local) { local } else { "https://$u" }
+        u = if on_lan(local) { local } else { "https://$u" }
     }
     if !u.starts_with("http://") && !u.starts_with("https://") { return .None }
     for tail in ["/", "/chat/completions", "/models", "/"] {
@@ -301,6 +301,7 @@ test "keys are checked first, saved, and forgotten" {
 test "custom addresses are forgiving" {
     provide { std.sys.MemFs, Llm.Hosts } {
         assert clean_url("localhost:8000/") == .Some("http://localhost:8000")
+        assert clean_url("192.168.1.20:8000") == .Some("http://192.168.1.20:8000")
         assert clean_url("https://a.test/v1/chat/completions") == .Some("https://a.test/v1")
         assert clean_url("a.test/v1/models/") == .Some("https://a.test/v1")
         for bad in ["", "ftp://a.test", "https://", "a b", "https://u:p@a.test"] { assert clean_url(bad) is .None }

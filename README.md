@@ -83,7 +83,7 @@ The side panel is live data. The heartbeat speeds up with tokens per second and 
 - File tools refuse paths outside the project and paths through symlinks.
 - Risk is judged from the call itself, for every command in a line. Web fetches, pushes, recursive deletes, `sudo` and similar always ask at the default setting. With `--print` nobody can answer, so they are refused.
 - Commands are tied to the agent: if it dies, even by `kill -9`, they stop.
-- Requests go through the system `curl`, because Blood's own TLS is unaudited. Keys are passed on curl's stdin, never in its arguments, and never over plain `http` to another machine.
+- Requests go through the system `curl`, because Blood's own TLS is unaudited. Keys are passed on curl's stdin, never in its arguments. Plain `http` is allowed for a key only on your local network (private addresses, `.local`, `.lan` and bare host names); anything public needs `https`.
 - Replay logs and reports live in `~/.hemogoblin` (mode 0700, or `HEMO_HOME`) with recognizable secrets masked. Masking is pattern-based, so treat the logs as private.
 
 ## Limits

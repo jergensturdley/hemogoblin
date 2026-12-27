@@ -71,7 +71,7 @@ fn poller(watch: std.sync.Channel<Vec<Endpoint>>, local_ms: u64) needs { Hub, Ll
         if rounds % 15 == 0 { everything = true }
         for e in eps {
             if Hub.cancelled() { return }
-            let local = is_loopback(e.url)
+            let local = on_lan(e.url)
             if !local && !everything { continue }
             match try fetch_models(e) {
                 .Ok(names) => Hub.emit(.Catalog { provider: e.name.clone(), names: names.clone() }),
@@ -114,7 +114,12 @@ fn sign_in(mut s: Session, provider: str, url: str, key: str, watch: std.sync.Ch
         return
     }
     tell_status(s)
-    Hub.emit(.SignedIn { provider: r.ep.name.clone(), names: r.models.clone(), note: r.warning.clone() })
+    let text = r.warning.clone()
+    // Fine at home, worth knowing on a shared network.
+    if text.is_empty() && !r.ep.key.is_empty() && r.ep.url.starts_with("http://") && !is_loopback(r.ep.url) {
+        text = "${r.models.len()} models · over http, so others on this network could read the key"
+    }
+    Hub.emit(.SignedIn { provider: r.ep.name.clone(), names: r.models.clone(), note: text })
     let _ = watch.send(s.watched())
 }
 

@@ -46,7 +46,6 @@ pub struct Lane { pub role: str, pub status: LaneStatus, pub tokens: u64 }
 
 pub enum Msg {
     Ev(Event)
-    Toggle(u64)
     Choose(u64)
     Command(u64)
 }
@@ -54,6 +53,16 @@ pub enum Msg {
 pub struct Ui {
     pub blocks: Vec<Block> = []
     pub input: tui.TextInputState
+    /// Cells a prompt row holds before it wraps.
+    pub prompt_wrap: u64 = 80
+    /// Where the transcript and the prompt were last drawn, for the mouse.
+    pub log: Place = Place {}
+    pub prompt: Place = Place {}
+    pub picked: Picked = Picked {}
+    /// Text the host should put on the clipboard.
+    pub copied: str = ""
+    pub flash: str = ""
+    pub flash_until: u64 = 0
     pub modal: Modal = .None
     /// When the modal opened: keys typed before it could be read are ignored.
     pub modal_at: u64 = 0
@@ -470,6 +479,10 @@ fn Ui.last(mut u: Ui, n: u64) {
 
 pub fn Ui.key(mut u: Ui, code: u32, mods: u8) {
     let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let had = u.picked.range(u.picked.pane) is .Some(_)
+    // Ctrl-C on a highlight means copy, not stop.
+    if had && ctrl && code == 'c' { u.copied = u.picked_text(); u.picked = Picked {}; return }
+    u.picked = Picked {}
     if ctrl && code == 'c' { u.interrupt(); return }
     if !(u.modal is .None) {
         // A dialog that appears mid-word must not take the rest of the word as its answer.
@@ -493,6 +506,7 @@ pub fn Ui.key(mut u: Ui, code: u32, mods: u8) {
         if code == terminal.KEY_DOWN { u.palette_sel = (u.palette_sel + 1) % menu.len(); return }
         if code == terminal.KEY_TAB || (code == terminal.KEY_ENTER && mods == 0) { u.choose_command(menu[u.palette_sel], code == terminal.KEY_TAB); return }
     }
+    if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && mods == 0 && u.climb(code == terminal.KEY_UP) { return }
     if (code == terminal.KEY_UP || code == terminal.KEY_DOWN) && u.input.line_count() <= 1 { u.browse(code == terminal.KEY_UP); return }
     match u.input.handle_key(tui.KeyEvent { code, mods }) {
         .Submit => {

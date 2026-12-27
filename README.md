@@ -73,6 +73,8 @@ Model lists refresh by themselves: local servers every 20 seconds, hosted ones e
 
 Type `/` for all commands, or `/help` for keys.
 
+Drag over the conversation or the prompt to select text; letting go copies it. Decoration stays out of the copy and wrapped lines come out whole. For the side panel and dialogs, use your terminal's own selection: hold Option in iTerm2, Fn in Terminal, or Shift in most others.
+
 The side panel is live data. The heartbeat speeds up with tokens per second and goes flat when a turn fails; bars show how long each tool took.
 
 ## Safety
@@ -103,6 +105,7 @@ The side panel is live data. The heartbeat speeds up with tokens per second and 
 | `tools.blood`, `proc.blood`, `risk.blood` | tools, sandboxed processes, risk rules |
 | `store.blood`, `redact.blood`, `diff.blood` | logs, reports, rewind, skills; secret masking; diffs |
 | `ui.blood`, `view.blood`, `host.blood` | interface state, drawing, terminal loop and threads |
+| `select.blood` | mouse selection, the clipboard, prompt wrapping |
 | `gfx.blood`, `layout.blood` | pixels, braille plots; markdown and code layout |
 
 ```sh

@@ -248,7 +248,6 @@ fn deliver(mut u: Ui, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Ans
 fn on_message(mut u: Ui, move m: Msg) {
     match m {
         .Ev(e) => u.event(e.clone()),
-        .Toggle(at) => u.toggle(at),
         .Choose(at) => u.choose(at),
         .Command(at) => u.choose_command(at, false),
     }
@@ -257,7 +256,7 @@ fn on_message(mut u: Ui, move m: Msg) {
 fn on_input(mut u: Ui, ev: terminal.Event, bytes: [u8]) {
     match ev {
         .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { u.key(code, mods) },
-        .Mouse { kind, .. } => if kind == terminal.MOUSE_SCROLL_UP { u.wheel(true) } else if kind == terminal.MOUSE_SCROLL_DOWN { u.wheel(false) },
+        .Mouse { kind, button, col, row, .. } => if kind == terminal.MOUSE_SCROLL_UP { u.wheel(true) } else if kind == terminal.MOUSE_SCROLL_DOWN { u.wheel(false) } else { u.mouse(kind, button, col.to_u64(), row.to_u64()) },
         .Paste(span) => {
             let from = span.off.to_u64()
             let text = lossy(bytes[from..(from + span.len.to_u64())])
@@ -305,7 +304,7 @@ pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
             mut rt, mut u, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
             { mut s, move m => { on_message(mut s, move m); deliver(mut s, jobs, answers, stop) } },
-            { mut s, ev, bytes => { on_input(mut s, ev, bytes); deliver(mut s, jobs, answers, stop) } },
+            { mut s, ev, bytes => { on_input(mut s, ev, bytes); copy_out(mut s); deliver(mut s, jobs, answers, stop) } },
         )
         // However the loop ended, the worker must hear about it or the scope never closes.
         set_flag(stop, true)

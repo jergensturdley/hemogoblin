@@ -19,6 +19,10 @@ pub struct Line {
     pub segs: Vec<Seg> = []
     /// Fills the row past the text.
     pub fill: u32 = BG
+    /// Cells of decoration in front that a copy leaves out.
+    pub gutter: u64 = 0
+    /// What stood where this line was wrapped off the one above; a copy puts it back.
+    pub glue: Option<str> = .None
 }
 
 pub fn seg(text: str, pen: Pen) -> Seg { Seg { text: text.clone(), pen } }
@@ -37,7 +41,8 @@ pub fn clean(s: str) -> str { terminal.sanitize(s.replace("\r\n", "\n").replace(
 /// Wraps at spaces, breaking only words longer than a whole line.
 pub fn wrap(segs: Vec<Seg>, width: u64, first: Seg, rest: Seg, fill: u32) -> Vec<Line> {
     let out: Vec<Line> = []
-    let line = Line { segs: [first.clone()], fill }
+    // A bullet is part of the text; bars and marks are not.
+    let line = Line { segs: [first.clone()], fill, gutter: if first.text.contains("•") { 0 } else { text_width(first.text) } }
     let used = text_width(first.text)
     let start = used
     let room = std.num.max(width, start + 4)
@@ -47,7 +52,7 @@ pub fn wrap(segs: Vec<Seg>, width: u64, first: Seg, rest: Seg, fill: u32) -> Vec
             let word = words[i].clone()
             if i > 0 && used > start {
                 if used + 1 + text_width(word) > room {
-                    out.push(std.mem.replace(mut line, Line { segs: [rest.clone()], fill }))
+                    out.push(std.mem.replace(mut line, Line { segs: [rest.clone()], fill, gutter: text_width(rest.text), glue: .Some(" ") }))
                     used = text_width(rest.text)
                     start = used
                 } else {
@@ -60,7 +65,7 @@ pub fn wrap(segs: Vec<Seg>, width: u64, first: Seg, rest: Seg, fill: u32) -> Vec
                 let cut = if b.end == 0 { word.len() } else { b.end }
                 line.segs.push(piece(word, 0, cut, s.pen))
                 word = word[cut..word.len()].clone()
-                out.push(std.mem.replace(mut line, Line { segs: [rest.clone()], fill }))
+                out.push(std.mem.replace(mut line, Line { segs: [rest.clone()], fill, gutter: text_width(rest.text), glue: .Some("") }))
                 used = text_width(rest.text)
                 start = used
                 if word.is_empty() { break }
@@ -192,8 +197,8 @@ fn indent_of(s: str) -> u64 {
 fn wrap_code(segs: Vec<Seg>, width: u64, edge: Seg) -> Vec<Line> {
     let fill = edge.pen.bg
     let out: Vec<Line> = []
-    let line = Line { segs: [edge.clone()], fill }
     let start = text_width(edge.text)
+    let line = Line { segs: [edge.clone()], fill, gutter: start }
     let used = start
     let room = std.num.max(width, start + 4)
     for s in segs {
@@ -203,7 +208,7 @@ fn wrap_code(segs: Vec<Seg>, width: u64, edge: Seg) -> Vec<Line> {
             if cut == 0 && used == start { break }
             line.segs.push(piece(rest, 0, cut, s.pen))
             rest = rest[cut..rest.len()].clone()
-            out.push(std.mem.replace(mut line, Line { segs: [edge.clone()], fill }))
+            out.push(std.mem.replace(mut line, Line { segs: [edge.clone()], fill, gutter: start, glue: .Some("") }))
             used = start
         }
         used += text_width(rest)
@@ -241,7 +246,10 @@ pub fn diff_view(diff: str, width: u64) -> Vec<Line> {
         }
         let edge = Seg { text: "  $mark ", pen: Pen { fg, bg, bold: true } }
         let pen = Pen { fg: if mark == " " { DIM } else { BONE }, bg }
-        out.append_move(wrap_code(highlight(clean(after(l, 1)), pen), width, edge))
+        let wrapped = wrap_code(highlight(clean(after(l, 1)), pen), width, edge)
+        // The + or - is worth copying.
+        wrapped[0].gutter = 2
+        out.append_move(wrapped)
     }
     out
 }

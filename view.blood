@@ -140,13 +140,17 @@ pub fn block_lines(k: Kind, open: bool, width: u64, quiet: bool) -> Vec<Line> {
 fn Ui.lay_out(mut u: Ui, width: u64) -> u64 {
     let quiet = u.quiet
     let total: u64 = 0
+    let moved = false
     for b in mut u.blocks {
         if b.width != width {
+            if b.width != 0 { moved = true }
             b.lines = block_lines(b.kind, b.open, width, quiet)
             b.width = width
         }
         total += b.lines.len()
     }
+    // A new width puts other text under the highlight.
+    if moved && u.picked.pane == .Log { u.picked = Picked {} }
     total
 }
 
@@ -166,6 +170,8 @@ fn transcript(mut u: Ui, mut v: tui.View<Msg>, w: u64, h: u64) {
     let furthest = total.saturating_sub(h)
     if u.scroll > furthest { u.scroll = furthest }
     let first = furthest - u.scroll
+    u.log = Place { x: 1, y: 1, w: inner, h, first, lines: total }
+    let marked = u.picked.range(.Log)
     v.row(tui.Box { width: .Fixed(w.to_u16()), height: .Fixed(h.to_u16()) }) { mut v =>
         v.spacer(.Fixed(1), .Fixed(1))
         v.col(tui.Box { width: .Fixed(inner.to_u16()), height: .Fixed(h.to_u16()) }) { mut v =>
@@ -176,8 +182,12 @@ fn transcript(mut u: Ui, mut v: tui.View<Msg>, w: u64, h: u64) {
                 if at + n > first && at < first + h {
                     for k in 0..n {
                         if at + k < first || at + k >= first + h { continue }
-                        draw_line(mut v, b.lines[k], inner)
-                        if k == 1 && b.kind is .Tool { .. } { v.on_click(.Toggle(i)) }
+                        match marked {
+                            .Some((from, to)) if at + k >= from.line && at + k <= to.line => {
+                                draw_line(mut v, mark_line(b.lines[k], if at + k == from.line { from.col } else { 0 }, if at + k == to.line { to.col } else { ENDLESS }), inner)
+                            }
+                            _ => draw_line(mut v, b.lines[k], inner),
+                        }
                     }
                 }
                 at += n
@@ -377,6 +387,8 @@ fn status(mut u: Ui, mut v: tui.View<Msg>, w: u64) {
             v.span(" · step ${u.step} · ${fmt_ms((u.now.saturating_sub(u.started)) / 100 * 100)} · ${fmt_tokens(u.usage.prompt)}↑ ${fmt_tokens(u.usage.completion)}↓", style(DIM, BG))
             if !u.queued.is_empty() { v.span(" · 1 queued", style(AMBER, BG)) }
             v.span("   Esc stops", style(FAINT, BG))
+        } else if u.now < u.flash_until {
+            v.span(" ${u.flash}", style(GREEN, BG))
         } else if u.scroll > 0 {
             v.span(" ↓ ${u.scroll} lines below · Esc", style(AMBER, BG))
         } else {
@@ -437,7 +449,7 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
             dialog(mut v, w, title, BLOOD) { mut v =>
                 v.rich(row_of(inner, PANEL)) { mut v =>
                     v.span("filter ", style(FAINT, PANEL))
-                    v.span("${u.filter}▏", style(BONE, PANEL))
+                    v.span("${ui.tokens.fit(u.filter, inner - 8, .Left)}▏", style(BONE, PANEL))
                 }
                 v.spacer(.Fixed(1), .Fixed(1))
                 for i in from..std.num.min(from + most, shown.len()) { choice(mut v, inner, i == sel, items[shown[i]], shown[i]) }
@@ -467,7 +479,7 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
             v.spacer(.Fixed(1), .Fixed(1))
             v.rich(row_of(inner, RAISED)) { mut v =>
                 v.span(" › ", strong(BLOOD, RAISED))
-                v.span(if u.input.is_empty() { "or type an answer" } else { "${fit(u.input.text(), inner - 5)}▏" }, style(if u.input.is_empty() { FAINT } else { BONE }, RAISED))
+                v.span(if u.input.is_empty() { "or type an answer" } else { "${ui.tokens.fit(u.input.text().replace("\n", " "), inner - 5, .Left)}▏" }, style(if u.input.is_empty() { FAINT } else { BONE }, RAISED))
             }
         },
         .Prompt { id, title, hint, link, secret } => dialog(mut v, w, title, BLOOD) { mut v =>
@@ -492,7 +504,7 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
             v.text(if link.is_empty() { "Enter continues · Esc cancels" } else { fit("Enter continues · Esc cancels · Ctrl-O gets a key at ${url_place(link)}", inner) }, tui.TextOptions { foreground: ink(FAINT) })
         },
         .Help => dialog(mut v, w, "Hemogoblin $VERSION", BLOOD) { mut v =>
-            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last tool's output (or click it)"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("PgUp PgDn, wheel", "scroll"), ("↑ ↓", "earlier messages")] {
+            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last tool's output (or click it)"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("PgUp PgDn, wheel", "scroll"), ("drag", "select text; letting go copies it"), ("↑ ↓", "earlier messages")] {
                 v.rich(row_of(inner, PANEL)) { mut v =>
                     v.span("${k.0}${" ".repeat(18u64.saturating_sub(text_width(k.0)))}", strong(BLOOD, PANEL))
                     v.span(fit(k.1, inner.saturating_sub(18)), style(BONE, PANEL))
@@ -513,6 +525,34 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
     u.modal = modal
 }
 
+/// The prompt, wrapped: the library's own input only scrolls sideways.
+fn prompt_box(mut u: Ui, mut v: tui.View<Msg>, shown: Vec<PromptRow>, w: u64, edge: u32) {
+    let text = u.input.text()
+    let (row, col) = prompt_spot(text, shown, u.input.caret())
+    let h = u.prompt.h
+    let top = std.num.min(u.prompt.first, shown.len() - h)
+    if row < top { top = row } else if row >= top + h { top = row + 1 - h }
+    u.prompt.first = top
+    let hint = if u.running { "queue a follow-up" } else { "what should bleed first?" }
+    let lines: Vec<str> = []
+    for r in shown { lines.push(text[r.from..r.to].clone()) }
+    v.input_box("prompt", if text.is_empty() { hint.clone() } else { std.text.join(lines, "\n") }, tui.InputOptions {
+        foreground: ink(BONE), background: ink(PANEL), border_color: ink(edge), placeholder_color: ink(FAINT),
+        border: .Rounded, width: .Fixed(w.to_u16()), height: .Fixed((h + 2).to_u16()), padding: tui.Insets.x(1),
+        cursor_col: col.to_u32(), cursor_row: row.to_u32(), scroll_y: top.to_u32(), multiline: true, is_placeholder: text.is_empty(),
+    })
+    let .Some((from, to)) = u.picked.range(.Prompt) else { return }
+    let at: u64 = 0
+    for i in 0..shown.len() {
+        if i >= from.line && i <= to.line {
+            let a = if i == from.line { fitting(lines[i], from.col) } else { 0 }
+            let b = if i == to.line { fitting(lines[i], to.col) } else { lines[i].len() }
+            if b > a { v.input_span((at + a).to_u32(), (b - a).to_u32(), style(0xFFFFFF, PICKED)) }
+        }
+        at += lines[i].len() + 1
+    }
+}
+
 pub fn draw(mut u: Ui, mut v: tui.View<Msg>) {
     u.now = std.num.max(v.now() / 1_000_000, 1)
     let cols = v.width().to_u64()
@@ -525,20 +565,21 @@ pub fn draw(mut u: Ui, mut v: tui.View<Msg>) {
     let main = if side { cols - SIDE } else { cols }
     let menu = u.palette()
     let menu_rows = std.num.min(std.num.min(menu.len(), 8), rows - 9)
-    let typed = std.num.clamp(u.input.line_count(), 1, 6)
+    // Borders and padding take 4 cells, the cursor past the last letter 1.
+    u.prompt_wrap = main - 5
+    let shown = prompt_rows(u.input.text(), u.prompt_wrap)
+    let typed = std.num.clamp(shown.len(), 1, std.num.clamp(rows / 3, 1, 10))
     let body = rows.saturating_sub(1 + menu_rows + 1 + typed + 2)
     v.col(tui.Box { width: .Fill, height: .Fill, background: ink(BG) }) { mut v =>
         header(u, mut v, cols)
         v.row(tui.Box { width: .Fixed(cols.to_u16()), height: .Fixed((rows - 1).to_u16()) }) { mut v =>
             v.col(tui.Box { width: .Fixed(main.to_u16()), height: .Fixed((rows - 1).to_u16()) }) { mut v =>
-                if is_fresh(u) { welcome(u, mut v, main, body) } else { transcript(mut u, mut v, main, body) }
+                if is_fresh(u) { u.log = Place {}; welcome(u, mut v, main, body) } else { transcript(mut u, mut v, main, body) }
                 if menu_rows > 0 { palette_view(u, menu, mut v, main, menu_rows) }
                 status(mut u, mut v, main)
                 let edge = if u.running { mix(DEEP, BLOOD, (sin(u.now.to_f64() / 300.0) + 1.0) / 2.0) } else { EDGE }
-                tui.text_input_themed(mut v, "prompt", mut u.input, if u.running { "queue a follow-up" } else { "what should bleed first?" }, tui.TextInputOptions {
-                    foreground: ink(BONE), background: ink(PANEL), border_color: ink(if u.motion { edge } else { EDGE }), placeholder_color: ink(FAINT),
-                    border: .Rounded, width: .Fixed(main.to_u16()), height: .Fixed((typed + 2).to_u16()), padding: tui.Insets.x(1),
-                })
+                u.prompt = Place { x: 2, y: rows - typed - 1, w: main - 4, h: typed, first: u.prompt.first, lines: shown.len() }
+                prompt_box(mut u, mut v, shown, main, if u.motion { edge } else { EDGE })
             }
             if side { sidebar(mut u, mut v, rows - 1) }
         }
@@ -611,7 +652,13 @@ test "clicking a tool opens its output" {
     assert !a.contains("line0") && a.contains("line11")
     for y in 0..40u64 {
         if a.row(y).contains("run_bash  seq") {
-            if a.click(5, y.to_u16()) is .Some(i) { on_message(mut u, a.rt.view.msgs[i.to_u64()].clone()) }
+            // A drag from the header selects; only a still click opens.
+            u.mouse(terminal.MOUSE_PRESS, 0, 5, y)
+            u.mouse(terminal.MOUSE_DRAG, 0, 9, y)
+            u.mouse(terminal.MOUSE_RELEASE, 0, 9, y)
+            assert !u.blocks[0].open && !u.copied.is_empty()
+            u.mouse(terminal.MOUSE_PRESS, 0, 5, y)
+            u.mouse(terminal.MOUSE_RELEASE, 0, 5, y)
             break
         }
     }

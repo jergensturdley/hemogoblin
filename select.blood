@@ -1,0 +1,342 @@
+/// Selecting text with the mouse, copying it, and the wrapped prompt.
+///
+/// The app reads the mouse for clicks and the wheel, which turns the terminal's own selection off,
+/// so it has to select for itself.
+namespace hemo
+
+pub const PICKED: u32 = 0x9C2A3C
+/// A column past any line's end.
+pub const ENDLESS: u64 = 1_000_000
+
+/// A cell, counted from the first line of its pane and not of the screen, so scrolling keeps it.
+@derive(Copy, Eq)
+pub struct Spot { pub line: u64 = 0, pub col: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum Pane { Neither, Log, Prompt }
+
+/// Where a pane is on the screen and which of its lines comes first.
+@derive(Copy)
+pub struct Place {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub first: u64 = 0
+    pub lines: u64 = 0
+}
+
+@derive(Copy)
+pub struct Picked {
+    pub pane: Pane = .Neither
+    pub start: Spot = Spot {}
+    pub end: Spot = Spot {}
+    pub held: bool = false
+    /// The pointer has left the cell it was pressed on.
+    pub dragged: bool = false
+}
+
+/// The marked cells of `pane` in reading order; the second is just past the last one.
+pub fn Picked.range(p: Picked, pane: Pane) -> Option<(Spot, Spot)> {
+    if p.pane != pane || pane == .Neither || !p.dragged { return .None }
+    let back = p.end.line < p.start.line || (p.end.line == p.start.line && p.end.col < p.start.col)
+    let (a, b) = if back { (p.end, p.start) } else { (p.start, p.end) }
+    .Some((a, Spot { line: b.line, col: b.col + 1 }))
+}
+
+/// Drags often start in the margin beside the text, so two cells either side count.
+fn Place.holds(p: Place, x: u64, y: u64) -> bool { x + 2 >= p.x && x < p.x + p.w + 2 && y >= p.y && y < p.y + p.h }
+
+/// The nearest text cell to a screen position, which may be outside the pane.
+fn Place.spot(p: Place, x: u64, y: u64) -> Spot {
+    if p.lines == 0 { return Spot {} }
+    if y < p.y { return Spot { line: p.first, col: 0 } }
+    let line = p.first + std.num.min(y - p.y, p.h.saturating_sub(1))
+    if line >= p.lines { return Spot { line: p.lines - 1, col: ENDLESS } }
+    Spot { line, col: if y >= p.y + p.h { ENDLESS } else { x.saturating_sub(p.x) } }
+}
+
+pub fn Ui.mouse(mut u: Ui, kind: u8, button: u8, x: u64, y: u64) {
+    if !(u.modal is .None) { u.picked = Picked {}; return }
+    if kind == terminal.MOUSE_PRESS {
+        u.picked = Picked {}
+        if button != 0 { return }
+        let pane: Pane = if u.log.holds(x, y) { .Log } else if u.prompt.holds(x, y) { .Prompt } else { return }
+        let at = if pane == .Log { u.log.spot(x, y) } else { u.prompt.spot(x, y) }
+        u.picked = Picked { pane, start: at, end: at, held: true }
+        return
+    }
+    if !u.picked.held { return }
+    if kind == terminal.MOUSE_DRAG {
+        let p = if u.picked.pane == .Log { u.log } else { u.prompt }
+        let at = p.spot(x, y)
+        if at != u.picked.start { u.picked.dragged = true }
+        u.picked.end = at
+        // Pulling past the edge brings more into view.
+        if u.picked.pane == .Log { if y < p.y { u.scroll += 1 } else if y >= p.y + p.h { u.scroll = u.scroll.saturating_sub(1) } }
+    } else if kind == terminal.MOUSE_RELEASE {
+        u.picked.held = false
+        if u.picked.dragged { u.copied = u.picked_text(); return }
+        if u.picked.pane == .Log { u.press_tool(u.picked.start.line) }
+        u.picked = Picked {}
+    }
+}
+
+/// Opens or closes the tool whose first row is transcript line `line`.
+fn Ui.press_tool(mut u: Ui, line: u64) {
+    let at: u64 = 0
+    for i in 0..u.blocks.len() {
+        if u.blocks[i].kind is .Tool { .. } { if line == at + 1 { u.toggle(i); return } }
+        at += u.blocks[i].lines.len()
+    }
+}
+
+/// The highlighted text as it was written: no bars, and wrapped lines whole again.
+pub fn Ui.picked_text(u: Ui) -> str {
+    if u.picked.range(.Prompt) is .Some((from, to)) {
+        let text = u.input.text()
+        let rows = prompt_rows(text, u.prompt_wrap)
+        if from.line >= rows.len() { return "" }
+        let last = std.num.min(to.line, rows.len() - 1)
+        let a = rows[from.line].from + fitting(text[rows[from.line].from..rows[from.line].to], from.col)
+        let b = rows[last].from + fitting(text[rows[last].from..rows[last].to], to.col)
+        return if b > a { text[a..b].clone() } else { "" }
+    }
+    let .Some((from, to)) = u.picked.range(.Log) else { return "" }
+    let out = ""
+    let at: u64 = 0
+    for b in u.blocks {
+        for l in b.lines {
+            if at >= from.line && at <= to.line {
+                if at > from.line { out.push(l.glue ?? "\n") }
+                out.push(line_text(l, if at == from.line { from.col } else { 0 }, if at == to.line { to.col } else { ENDLESS }))
+            }
+            at += 1
+        }
+    }
+    out.trim_end()
+}
+
+/// Splits `l` at cells `from` and `to`; the flag says which pieces lie between them.
+fn split_line(l: Line, from: u64, to: u64) -> Vec<(Seg, bool)> {
+    let out: Vec<(Seg, bool)> = []
+    let a = std.num.max(from, l.gutter)
+    let at: u64 = 0
+    for s in l.segs {
+        let i = fitting(s.text, a.saturating_sub(at))
+        let j = std.num.max(fitting(s.text, to.saturating_sub(at)), i)
+        if i > 0 { out.push((piece(s.text, 0, i, s.pen), false)) }
+        if j > i { out.push((piece(s.text, i, j, s.pen), true)) }
+        if j < s.text.len() { out.push((piece(s.text, j, s.text.len(), s.pen), false)) }
+        at += text_width(s.text)
+    }
+    out
+}
+
+pub fn mark_line(l: Line, from: u64, to: u64) -> Line {
+    let segs: Vec<Seg> = []
+    for p in split_line(l, from, to) { segs.push(if p.1 { Seg { text: p.0.text.clone(), pen: Pen { fg: 0xFFFFFF, bg: PICKED, ..p.0.pen } } } else { p.0.clone() }) }
+    Line { segs, fill: l.fill }
+}
+
+fn line_text(l: Line, from: u64, to: u64) -> str {
+    let out = ""
+    for p in split_line(l, from, to) { if p.1 { out.push(p.0.text) } }
+    out
+}
+
+// ---- the prompt ----
+
+/// Bytes `from..to` of the prompt on one row. Spaces dropped at a wrap lie between `to` and `next`.
+@derive(Copy)
+pub struct PromptRow { pub from: u64, pub to: u64, pub next: u64 }
+
+/// How the prompt wraps in `width` cells; never empty.
+pub fn prompt_rows(text: str, width: u64) -> Vec<PromptRow> {
+    let out: Vec<PromptRow> = []
+    let start: u64 = 0
+    for l in text.split("\n") {
+        let end = start + l.len()
+        let at = start
+        loop {
+            let b = ui.tokens.wrap_break(text, at, end, std.num.max(width, 1))
+            if b.next <= at || b.next >= end { out.push(PromptRow { from: at, to: if b.next <= at { end } else { b.end }, next: end }); break }
+            out.push(PromptRow { from: at, to: b.end, next: b.next })
+            at = b.next
+        }
+        start = end + 1
+    }
+    out
+}
+
+/// Row and column of byte `caret`.
+pub fn prompt_spot(text: str, rows: Vec<PromptRow>, caret: u64) -> (u64, u64) {
+    let row: u64 = 0
+    for i in 0..rows.len() { if rows[i].from <= caret { row = i } }
+    let r = rows[row]
+    (row, text_width(text[r.from..std.num.clamp(caret, r.from, r.to)]))
+}
+
+/// Moves the cursor a row up or down in a wrapped prompt; false when there is none.
+pub fn Ui.climb(mut u: Ui, up: bool) -> bool {
+    let text = u.input.text()
+    let rows = prompt_rows(text, u.prompt_wrap)
+    let (row, col) = prompt_spot(text, rows, u.input.caret())
+    if (up && row == 0) || (!up && row + 1 >= rows.len()) { return false }
+    let r = rows[if up { row - 1 } else { row + 1 }]
+    let goal = r.from + fitting(text[r.from..r.to], col)
+    let step = if up { terminal.KEY_LEFT } else { terminal.KEY_RIGHT }
+    loop {
+        let was = u.input.caret()
+        if (up && was <= goal) || (!up && was >= goal) { break }
+        let _ = u.input.handle_key(tui.KeyEvent { code: step })
+        if u.input.caret() == was { break }
+    }
+    true
+}
+
+// ---- the clipboard ----
+
+/// Puts what was selected on the clipboard and says so.
+pub fn copy_out(mut u: Ui) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let text = std.mem.replace(mut u.copied, "")
+    if text.is_empty() { return }
+    // Over ssh this machine's clipboard is the wrong one, so the terminal is asked to do it.
+    let remote = std.sys.Env.var("SSH_CONNECTION") is .Some(_)
+    let done = if remote { ask_terminal(text) } else { pbcopy(text, "general") }
+    let n = text.char_count()
+    u.flash = if !done { "could not reach the clipboard" } else if n == 1 { "copied 1 character" } else { "copied $n characters" }
+    u.flash_until = u.now + 2500
+}
+
+fn ask_terminal(text: str) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let caps = terminal.caps_from_env()
+    let bytes: str = terminal.clip_seq(text)
+    if !(caps.mux is .None) { bytes.push(terminal.clip_seq_for(text, caps.mux)) }
+    (try std.sys.Stdio.write_out(bytes)) is .Ok(_)
+}
+
+fn pbcopy(text: str, board: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/pbcopy")
+    cmd.args = ["-pboard", board.clone()]
+    // Without a UTF-8 locale pbcopy garbles anything past ASCII.
+    cmd.env = .Some(["LC_CTYPE=UTF-8"])
+    let .Ok(child) = (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) else { return false }
+    let sent = try child.write_all(text)
+    child.close_stdin()
+    if !(sent is .Ok(_)) { std.sys.IoChild.abort(move child); return false }
+    (try std.sys.IoChild.close_exit(move child)) is .Ok(.Code(0))
+}
+
+// ---- tests ----
+
+priv fn joined(text: str, width: u64) -> str {
+    let rows: Vec<str> = []
+    for r in prompt_rows(text, width) { rows.push(text[r.from..r.to].clone()) }
+    std.text.join(rows, "|")
+}
+
+test "a prompt wraps at words, keeps its line breaks and never overflows" {
+    assert joined("", 10) == "" && joined("short", 10) == "short"
+    assert joined("the quick brown fox", 10) == "the quick|brown fox"
+    assert joined("one\n\ntwo\n", 10) == "one||two|"
+    assert joined("abcdefghijklm", 5) == "abcde|fghij|klm"
+    for w in 1..12u64 {
+        let t = "日本語 mixed with a verylongwordindeed  and  spaces "
+        let rows = prompt_rows(t, w)
+        for r in rows { assert text_width(t[r.from..r.to]) <= std.num.max(w, 2) }
+        // Every byte the cursor can stand on belongs to a row.
+        for i in 1..rows.len() { assert rows[i].from == rows[i - 1].next }
+        assert rows[rows.len() - 1].next == t.len()
+    }
+}
+
+test "the cursor follows wrapped rows" {
+    let t = "the quick brown fox"
+    let rows = prompt_rows(t, 10)
+    assert prompt_spot(t, rows, 0) == (0u64, 0u64) && prompt_spot(t, rows, t.len()) == (1u64, 9u64)
+    let u = Ui.new(false)
+    u.prompt_wrap = 10
+    u.input.set_text(t.clone())
+    u.history = ["older"]
+    u.recall = 1
+    u.key(terminal.KEY_UP, 0)
+    assert u.input.text() == t && prompt_spot(t, rows, u.input.caret()).0 == 0
+    u.key(terminal.KEY_DOWN, 0)
+    assert u.input.text() == t && prompt_spot(t, rows, u.input.caret()).0 == 1
+}
+
+priv fn drag(mut u: Ui, x0: u64, y0: u64, x1: u64, y1: u64) {
+    u.mouse(terminal.MOUSE_PRESS, 0, x0, y0)
+    u.mouse(terminal.MOUSE_DRAG, 0, x1, y1)
+    u.mouse(terminal.MOUSE_RELEASE, 0, x1, y1)
+}
+
+priv fn paint(mut a: tui.TestApp<Msg>, mut u: Ui) { let _ = a.draw { mut v => draw(mut u, mut v) } }
+
+test "a long prompt stays on screen, grows, then scrolls" {
+    let u = Ui.new(false)
+    let a = tui.TestApp.new<Msg>(60, 30)
+    u.input.set_text("START ${"word ".repeat(30)}END")
+    paint(mut a, mut u)
+    assert a.contains("START") && a.contains("END") && u.prompt.h > 1
+    u.input.set_text("START ${"word ".repeat(400)}END")
+    paint(mut a, mut u)
+    assert !a.contains("START") && a.contains("END") && u.prompt.h == 10
+    for i in 0..60u64 { u.key(terminal.KEY_UP, 0) }
+    paint(mut a, mut u)
+    assert a.contains("START")
+}
+
+test "a drag copies text without bars and with wrapped lines whole" {
+    let u = Ui.new(false)
+    let a = tui.TestApp.new<Msg>(60, 30)
+    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron"
+    u.event(.TurnStart { task: long.clone(), team: false })
+    paint(mut a, mut u)
+    let y: u64 = 0
+    while !a.row(y).contains("alpha") { y += 1 }
+    // From the margin, past the end.
+    drag(mut u, 0, y, 59, y + 1)
+    assert u.copied == long
+    // Backwards is the same text.
+    u.copied = ""
+    drag(mut u, 57, y + 1, 1, y)
+    assert u.copied == long
+    // Part of one row, both end cells included.
+    drag(mut u, 4, y, 8, y)
+    assert u.copied == "alpha"
+    u.copied = ""
+    u.mouse(terminal.MOUSE_PRESS, 0, 6, y)
+    u.mouse(terminal.MOUSE_RELEASE, 0, 6, y)
+    assert u.copied == "" && u.picked.pane == .Neither
+}
+
+test "a drag over the prompt copies what was typed, and Ctrl-C copies before it stops anything" {
+    let u = Ui.new(false)
+    let a = tui.TestApp.new<Msg>(60, 30)
+    let text = "日本 first line that is long enough to wrap around the box edge\nsecond"
+    u.input.set_text(text.clone())
+    paint(mut a, mut u)
+    drag(mut u, u.prompt.x, u.prompt.y, 57, u.prompt.y + u.prompt.h - 1)
+    assert u.copied == text
+    u.copied = ""
+    u.running = true
+    u.key('c', terminal.MOD_CTRL)
+    assert u.copied == text && !u.stop && u.input.text() == text
+    u.key('c', terminal.MOD_CTRL)
+    assert u.stop
+}
+
+test "the clipboard gets every character" {
+    provide { std.sys.Host } {
+        // The font board, so running the tests leaves your clipboard alone.
+        assert pbcopy("héllo 日本\n", "font")
+        let c = std.sys.command("/usr/bin/pbpaste")
+        c.args = ["-pboard", "font"]
+        c.env = .Some(["LC_CTYPE=UTF-8"])
+        let got = try std.sys.run_bytes(c, 4096)
+        assert got is .Ok(_)
+        if got is .Ok(o) { assert lossy(o.stdout) == "héllo 日本\n" }
+    }
+}

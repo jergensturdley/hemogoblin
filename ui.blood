@@ -31,6 +31,8 @@ pub enum Modal {
     /// One line of typing. A `secret` is drawn as dots and kept nowhere else.
     Prompt { id: str, title: str, hint: str, link: str, secret: bool }
     Help
+    /// Asks before permissions are skipped.
+    Skip
 }
 
 pub struct Row {
@@ -66,6 +68,10 @@ pub struct Ui {
     pub modal: Modal = .None
     /// When the modal opened: keys typed before it could be read are ignored.
     pub modal_at: u64 = 0
+    /// A question from the worker that waits behind [[Modal.Skip]].
+    pub held: Modal = .None
+    /// Risky calls run without asking. Never saved: every start asks again.
+    pub skip: bool = false
     pub sel: u64 = 0
     pub filter: str = ""
     pub history: Vec<str> = []
@@ -137,6 +143,7 @@ pub fn commands() -> Vec<Command> {
         Command { name: "/usage", args: "", about: "tokens per turn and role" },
         Command { name: "/last", args: "[n]", about: "show a tool's full output" },
         Command { name: "/dir", args: "<path>", about: "change the project folder" },
+        Command { name: "/permissions", args: "", about: "skip permission prompts, or ask again" },
         Command { name: "/net", args: "on|off", about: "network for sandboxed commands" },
         Command { name: "/sandbox", args: "", about: "how commands are confined" },
         Command { name: "/skills", args: "", about: "installed skills" },
@@ -161,6 +168,42 @@ fn Ui.open_modal(mut u: Ui, move m: Modal, sel: u64) {
     u.modal_at = u.now
     u.sel = sel
     u.filter = ""
+}
+
+// ---- permissions ----
+
+/// Shows a question the worker waits on, unless it needs no answer from a person.
+fn Ui.put(mut u: Ui, move m: Modal, sel: u64) {
+    if u.skip && m is .Approve { name, risk, .. } && risk != .Critical {
+        // Whoever pressed stop did not mean this one to go ahead.
+        u.answers.push(.Ruling(if u.stop { .Deny } else { .Once }))
+        if !u.stop { u.note(.Info, "$name allowed without asking · ${risk.label()} risk") }
+        return
+    }
+    if u.modal is .Skip { u.held = move m; return }
+    u.open_modal(move m, sel)
+}
+
+/// Turning it on takes a confirmation; turning it off does not.
+pub fn Ui.toggle_skip(mut u: Ui) {
+    if u.skip {
+        u.skip = false
+        u.note(.Good, "asking again before risky calls")
+        return
+    }
+    if u.modal is .Skip { return }
+    u.held = std.mem.replace(mut u.modal, .None)
+    u.open_modal(.Skip, 1)
+}
+
+/// Closes the confirmation and goes back to what waited behind it.
+fn Ui.settle_skip(mut u: Ui, on: bool) {
+    u.skip = on
+    if on { u.note(.Warn, "skipping permissions · Shift-Tab asks again") }
+    let waiting = std.mem.replace(mut u.held, .None)
+    if waiting is .None { return }
+    let critical = waiting is .Approve { risk: .Critical, .. }
+    u.put(move waiting, if critical { 2 } else { 0 })
 }
 
 // ---- events from the worker ----
@@ -200,9 +243,9 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
         .Ask { question, options, .. } => {
             let shown: Vec<str> = []
             for o in options { shown.push(clean(o)) }
-            u.open_modal(.Ask { question: clean(question), options: shown }, 0)
+            u.put(.Ask { question: clean(question), options: shown }, 0)
         }
-        .Approve { name, detail, risk } => u.open_modal(.Approve { name: clean(name), detail: clean(detail), risk }, if risk == .Critical { 2 } else { 0 }),
+        .Approve { name, detail, risk } => u.put(.Approve { name: clean(name), detail: clean(detail), risk }, if risk == .Critical { 2 } else { 0 }),
         .Catalog { provider, names } => u.on_catalog(provider, names),
         .Polled => u.on_polled(),
         .Providers { rows, forget } => u.on_providers(rows, forget),
@@ -238,6 +281,7 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
             u.streaming = false
             // Nobody is waiting on these any more; a picker the job opened stays.
             if u.modal is .Approve { .. } | .Ask { .. } { u.modal = .None }
+            u.held = .None
             if !u.queued.is_empty() && !u.model.is_empty() {
                 let next = std.mem.replace(mut u.queued, "")
                 let team = std.mem.replace(mut u.queued_team, false)
@@ -401,6 +445,7 @@ fn Ui.command(mut u: Ui, text: str) {
             for b in mut u.blocks { b.width = 0 }
             u.note(.Info, if u.quiet { "reasoning hidden" } else { "reasoning shown" })
         }
+        "/permissions" => u.toggle_skip(),
         "/sidebar" => u.sidebar = !u.sidebar,
         "/motion" => u.motion = !u.motion,
         "/new" => { u.blocks = []; u.digests = []; u.prompts = []; u.goal = ""; u.jobs.push(.Fresh) }
@@ -484,6 +529,7 @@ pub fn Ui.key(mut u: Ui, code: u32, mods: u8) {
     if had && ctrl && code == 'c' { u.copied = u.picked_text(); u.picked = Picked {}; return }
     u.picked = Picked {}
     if ctrl && code == 'c' { u.interrupt(); return }
+    if code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 && u.modal is .None | .Approve { .. } { u.toggle_skip(); return }
     if !(u.modal is .None) {
         // A dialog that appears mid-word must not take the rest of the word as its answer.
         if u.now >= u.modal_at + 350 || code == terminal.KEY_ESCAPE { u.modal_key(code, mods) }
@@ -556,6 +602,7 @@ fn Ui.interrupt(mut u: Ui) {
 
 /// Closes a dialog the worker is waiting on with the safe answer.
 fn Ui.refuse(mut u: Ui) {
+    if u.modal is .Skip { u.modal = std.mem.replace(mut u.held, .None) }
     match u.modal {
         .Approve { .. } => u.answers.push(.Ruling(.Deny)),
         .Ask { .. } => u.answers.push(.Text(.None)),
@@ -593,12 +640,13 @@ pub fn filtered(items: Vec<str>, filter: str) -> Vec<u64> {
 }
 
 fn Ui.modal_key(mut u: Ui, code: u32, mods: u8) {
-    if code == terminal.KEY_ESCAPE { u.refuse(); return }
+    if code == terminal.KEY_ESCAPE { if u.modal is .Skip { u.choose(1) } else { u.refuse() }; return }
     if u.modal is .Prompt { .. } { u.prompt_key(code, mods); return }
     let step: i64 = if code == terminal.KEY_UP || code == terminal.KEY_LEFT { -1 } else if code == terminal.KEY_DOWN || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB { 1 } else { 0 }
     let choices: u64 = match u.modal {
         .Picker { items, .. } => filtered(items, u.filter).len(),
         .Approve { .. } => 3,
+        .Skip => 2,
         .Ask { options, .. } => options.len(),
         _ => 0,
     }
@@ -615,6 +663,10 @@ fn Ui.modal_key(mut u: Ui, code: u32, mods: u8) {
     }
     if u.modal is .Help {
         if code == terminal.KEY_ENTER || code == 'q' { u.modal = .None }
+        return
+    }
+    if u.modal is .Skip {
+        if code == 'y' { u.choose(0) } else if code == 'n' { u.choose(1) } else if code == terminal.KEY_ENTER { u.choose(u.sel) }
         return
     }
     if u.modal is .Approve { .. } {
@@ -659,6 +711,7 @@ pub fn Ui.choose(mut u: Ui, at: u64) {
                 .Replay => { u.running = true; u.jobs.push(.Replay { path: value, speed: u.replay_speed }) }
             }
         }
+        .Skip => u.settle_skip(at == 0),
         .Approve { .. } => u.answers.push(.Ruling(if at == 0 { .Once } else if at == 1 { .Always } else { .Deny })),
         .Ask { options, .. } => {
             let typed = u.input.text().trim()

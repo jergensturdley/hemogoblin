@@ -353,6 +353,7 @@ fn sidebar(mut u: Ui, mut v: tui.View<Msg>, h: u64) {
             pair(mut v, "files", "$files", BONE)
             pair(mut v, "tokens", fmt_tokens(sum), BONE)
             pair(mut v, "models", "${u.model_count()}", BONE)
+            pair(mut v, "asks", if u.skip { "critical only" } else { "before risk" }, if u.skip { AMBER } else { GREEN })
             pair(mut v, "sandbox", if u.sandboxed { if u.net { "on, with network" } else { "on" } } else { "OFF" }, if u.sandboxed { GREEN } else { AMBER })
         }
     }
@@ -381,6 +382,8 @@ fn header(u: Ui, mut v: tui.View<Msg>, w: u64) {
 
 fn status(mut u: Ui, mut v: tui.View<Msg>, w: u64) {
     v.rich(row_of(w, BG)) { mut v =>
+        // First, so that no width and no other message hides it.
+        if u.skip { v.span(" SKIPPING PERMISSIONS ", strong(0xFFFFFF, 0xB4061E)) }
         if u.running {
             v.span(" ${tui.kit.spinner_glyph(u.now / 90)} ", strong(BLOOD, BG))
             v.span(if u.replaying { "replaying" } else if u.stop { "clotting" } else { "pumping" }, strong(BONE, BG))
@@ -470,8 +473,25 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
                 choice(mut v, inner, sel == 0, "y  allow once", 0)
                 choice(mut v, inner, sel == 1, if risk == .Critical { "a  allow once (critical calls always ask)" } else { "a  allow this exact call for the session" }, 1)
                 choice(mut v, inner, sel == 2, "n  deny", 2)
+                if !u.skip { v.text("Shift-Tab skips permissions from now on", tui.TextOptions { foreground: ink(FAINT) }) }
             }
         }
+        .Skip => dialog(mut v, w, "Skip permissions?", BLOOD) { mut v =>
+            let lead = Pen { bg: PANEL }
+            let text: Vec<Line> = wrap_plain("Commands, web fetches and file changes will run without asking, until you switch this off or leave.", inner, "", lead)
+            text.push(Line { fill: PANEL })
+            text.append_move(if u.sandboxed {
+                wrap_plain("The sandbox stays on: commands cannot write outside the project and temp folders${if u.net { ", but they can use the network" } else { " or use the network" }}. Web fetches are not sandboxed and could send data out.", inner, "", lead)
+            } else {
+                wrap_plain("The sandbox is OFF: commands could change, delete or send out anything your account can reach.", inner, "", Pen { fg: 0xFF7A85, bg: PANEL, bold: true })
+            })
+            text.push(Line { fill: PANEL })
+            text.append_move(wrap_plain("Critical calls still ask, such as writing to .git or deleting the whole project.", inner, "", Pen { fg: DIM, bg: PANEL }))
+            for l in text { draw_line(mut v, l, inner) }
+            v.spacer(.Fixed(1), .Fixed(1))
+            choice(mut v, inner, sel == 0, "y  skip permissions", 0)
+            choice(mut v, inner, sel == 1, "n  keep asking", 1)
+        },
         .Ask { question, options } => dialog(mut v, w, "The agent asks", STEEL) { mut v =>
             for l in wrap_plain(question, inner, "", Pen { bg: PANEL }) { draw_line(mut v, l, inner) }
             v.spacer(.Fixed(1), .Fixed(1))
@@ -504,7 +524,7 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
             v.text(if link.is_empty() { "Enter continues · Esc cancels" } else { fit("Enter continues · Esc cancels · Ctrl-O gets a key at ${url_place(link)}", inner) }, tui.TextOptions { foreground: ink(FAINT) })
         },
         .Help => dialog(mut v, w, "Hemogoblin $VERSION", BLOOD) { mut v =>
-            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last tool's output (or click it)"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("PgUp PgDn, wheel", "scroll"), ("drag", "select text; letting go copies it"), ("↑ ↓", "earlier messages")] {
+            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last tool's output (or click it)"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("Shift-Tab", "skip permissions, or ask again"), ("PgUp PgDn, wheel", "scroll"), ("drag", "select text; letting go copies it"), ("↑ ↓", "earlier messages")] {
                 v.rich(row_of(inner, PANEL)) { mut v =>
                     v.span("${k.0}${" ".repeat(18u64.saturating_sub(text_width(k.0)))}", strong(BLOOD, PANEL))
                     v.span(fit(k.1, inner.saturating_sub(18)), style(BONE, PANEL))
@@ -641,6 +661,70 @@ test "typing, commands and the approval dialog" {
     assert u.answers.len() == 1 && u.answers[0] is .Ruling(.Deny) && u.modal is .None
 }
 
+priv fn approval(risk: Risk) -> Event { .Approve { name: "run_bash", detail: "rm -r build", risk } }
+
+test "skipping permissions takes a yes, works on a waiting question and still asks when critical" {
+    let u = demo_ui()
+    let a = tui.TestApp.new<Msg>(110, 40)
+    u.running = true
+    u.now = 5000
+    u.event(approval(.High))
+    // From inside the question; Enter lands on "keep asking" and brings the question back.
+    u.key(terminal.KEY_TAB, terminal.MOD_SHIFT)
+    draw_app(mut a, mut u)
+    assert a.contains("Skip permissions?") && a.contains("sandbox stays on") && u.answers.len() == 0
+    u.now = 6000
+    u.key(terminal.KEY_ENTER, 0)
+    assert !u.skip && u.modal is .Approve { .. } && u.answers.len() == 0
+    u.key(terminal.KEY_TAB, terminal.MOD_SHIFT)
+    u.now = 7000
+    u.key(terminal.KEY_ESCAPE, 0)
+    assert !u.skip && u.modal is .Approve { .. } && !u.stop
+    // Yes answers the waiting question too.
+    u.key(terminal.KEY_TAB, terminal.MOD_SHIFT)
+    u.now = 8000
+    u.key('y', 0)
+    assert u.skip && u.modal is .None && u.answers.len() == 1 && u.answers[0] is .Ruling(.Once)
+    draw_app(mut a, mut u)
+    assert a.contains("SKIPPING PERMISSIONS") && a.contains("critical only")
+    u.answers = []
+    u.event(approval(.High))
+    assert u.modal is .None && u.answers[0] is .Ruling(.Once)
+    u.answers = []
+    u.event(approval(.Critical))
+    assert u.modal is .Approve { .. } && u.answers.len() == 0 && u.sel == 2
+    u.now = 9000
+    u.key('n', 0)
+    // After a stop nothing more is waved through.
+    u.answers = []
+    u.key(terminal.KEY_ESCAPE, 0)
+    u.event(approval(.High))
+    assert u.answers.len() == 1 && u.answers[0] is .Ruling(.Deny)
+    // Off needs no confirmation.
+    u.stop = false
+    u.answers = []
+    u.key(terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert !u.skip && u.modal is .None
+    u.event(approval(.High))
+    assert u.modal is .Approve { .. } && u.answers.len() == 0
+}
+
+test "a question that arrives behind the confirmation is neither lost nor answered by it" {
+    let u = demo_ui()
+    u.running = true
+    u.now = 5000
+    u.submit("/permissions")
+    u.event(approval(.High))
+    assert u.modal is .Skip && u.answers.len() == 0
+    u.now = 6000
+    u.key('n', 0)
+    assert u.modal is .Approve { .. } && !u.skip
+    // Ctrl-C from the confirmation denies what waits and stops the turn.
+    u.key(terminal.KEY_TAB, terminal.MOD_SHIFT)
+    u.key('c', terminal.MOD_CTRL)
+    assert u.stop && u.modal is .None && u.answers.len() == 1 && u.answers[0] is .Ruling(.Deny)
+}
+
 test "clicking a tool opens its output" {
     let u = demo_ui()
     let a = tui.TestApp.new<Msg>(100, 40)
@@ -698,6 +782,9 @@ test "every size draws without a trap" {
         u.event(.Ask { question: "Which one of these?", options: ["left", "right"] , free: true })
         draw_app(mut a, mut u)
         u.modal = .Help
+        draw_app(mut a, mut u)
+        u.modal = .None
+        u.toggle_skip()
         draw_app(mut a, mut u)
         u.modal = .Prompt { id: "x", title: "X", hint: "a hint long enough to wrap in a narrow window", link: "https://x.test/keys", secret: true }
         u.field = "k".repeat(300)

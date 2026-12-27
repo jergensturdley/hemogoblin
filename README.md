@@ -86,6 +86,7 @@ The side panel is live data. The heartbeat speeds up with tokens per second and 
 - Everything else in your home folder is readable, and a command can change anything inside the project without asking unless you use `--ask-at medium`.
 - File tools refuse paths outside the project and paths through symlinks.
 - Risk is judged from the call itself, for every command in a line. Web fetches, pushes, recursive deletes, `sudo` and similar always ask at the default setting. With `--print` nobody can answer, so they are refused.
+- **Skipping permissions:** `Shift-Tab` or `/permissions` stops the questions after a confirmation, also in the middle of a turn, and the status line says so in red. The sandbox stays as it is. Critical calls still ask: writing to `.git` or to key stores, piping a download into a shell, deleting the whole project. It is never saved, so each start asks again.
 - Commands are tied to the agent: if it dies, even by `kill -9`, they stop.
 - Requests go through the system `curl`, because Blood's own TLS is unaudited. Keys are passed on curl's stdin, never in its arguments. Plain `http` is allowed for a key only on your local network (private addresses, `.local`, `.lan` and bare host names); anything public needs `https`.
 - Replay logs and reports live in `~/.hemogoblin` (mode 0700, or `HEMO_HOME`) with recognizable secrets masked. Masking is pattern-based, so treat the logs as private.

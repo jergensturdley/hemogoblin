@@ -21,7 +21,7 @@ pub struct Block {
 }
 
 @derive(Copy, Eq)
-pub enum Pick { Model, Rewind, Replay, Login, Logout }
+pub enum Pick { Model, Rewind, Replay, Login, Logout, Plugin }
 
 pub enum Modal {
     None
@@ -31,6 +31,8 @@ pub enum Modal {
     /// One line of typing. A `secret` is drawn as dots and kept nowhere else.
     Prompt { id: str, title: str, hint: str, link: str, secret: bool }
     Help
+    /// What a plugin brings, and what may be done with it.
+    Plugin { id: str, title: str, detail: str, choices: Vec<str>, values: Vec<str> }
     /// Asks before permissions are skipped.
     Skip
 }
@@ -90,6 +92,9 @@ pub struct Ui {
     pub news: Vec<str> = []
     pub want_models: bool = false
     pub providers: Vec<ProviderRow> = []
+    /// Commands and skills from plugins and the user's folders.
+    pub extras: Vec<Command> = []
+    pub plugins: Vec<PluginRow> = []
     pub want_key: str = ""
     pub locked: bool = false
     pub field: str = ""
@@ -147,6 +152,7 @@ pub fn commands() -> Vec<Command> {
         Command { name: "/net", args: "on|off", about: "network for sandboxed commands" },
         Command { name: "/sandbox", args: "", about: "how commands are confined" },
         Command { name: "/skills", args: "", about: "installed skills" },
+        Command { name: "/plugins", args: "", about: "plugins from Claude Code, Codex and Pi" },
         Command { name: "/quiet", args: "", about: "hide or show the model's reasoning" },
         Command { name: "/sidebar", args: "", about: "hide or show the side panel" },
         Command { name: "/motion", args: "", about: "animation on or off" },
@@ -155,6 +161,12 @@ pub fn commands() -> Vec<Command> {
         Command { name: "/help", args: "", about: "keys and commands" },
         Command { name: "/quit", args: "", about: "leave" },
     ]
+}
+
+/// The built-in commands, then the ones plugins bring.
+pub fn Ui.command_at(u: Ui, at: u64) -> Command {
+    let all = commands()
+    if at < all.len() { all[at].clone() } else { u.extras[at - all.len()].clone() }
 }
 
 pub fn Ui.new(motion: bool) -> Ui { Ui { input: tui.TextInputState.multiline(), motion, pulse: Pulse.new(60) } }
@@ -255,6 +267,24 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
         .Runs { paths, titles } => {
             if paths.len() == 0 { u.note(.Info, "no recorded runs yet") } else {
                 u.open_modal(.Picker { what: .Replay, title: "Replay a run", items: titles.clone(), values: paths.clone() }, 0)
+            }
+        }
+        .Extras { names, hints, abouts } => {
+            u.extras = []
+            let mine = commands()
+            for i in 0..names.len() {
+                let taken = false
+                for c in mine { if c.name == "/${names[i]}" { taken = true } }
+                if !taken { u.extras.push(Command { name: "/${names[i]}", args: hints[i].clone(), about: abouts[i].clone() }) }
+            }
+        }
+        .Plugins(rows) => {
+            u.plugins = rows.clone()
+            let items: Vec<str> = []
+            let values: Vec<str> = []
+            for r in rows { items.push(r.title.clone()); values.push(r.id.clone()) }
+            if rows.len() == 0 { u.note(.Info, "no plugins found · install them with Claude Code, Codex or Pi, or put a folder in ~/.hemogoblin/plugins") } else {
+                u.open_modal(.Picker { what: .Plugin, title: "Plugins   ● on   ◐ on, its code waits   ○ off", items, values }, 0)
             }
         }
         .Status { locked, model, endpoint, workdir, branch, sandboxed, net, context } => {
@@ -364,8 +394,17 @@ pub fn Ui.palette(u: Ui) -> Vec<u64> {
     if !text.starts_with("/") || text.contains(" ") || text.contains("\n") || !(u.modal is .None) { return out }
     let all = commands()
     for i in 0..all.len() { if all[i].name.starts_with(text) { out.push(i) } }
+    // `/tdd` finds `/superpowers:tdd`, too.
+    let word = text[1..text.len()].clone()
+    let late: Vec<u64> = []
+    for i in 0..u.extras.len() {
+        let name: view str = u.extras[i].name
+        if name.starts_with(text) { out.push(all.len() + i) } else if !word.is_empty() && name.contains(":$word") { late.push(all.len() + i) }
+    }
+    out.append_move(late)
     if out.len() > 0 { return out }
     for i in 0..all.len() { if tui.fuzzy_score(text, all[i].name) is .Some(_) { out.push(i) } }
+    for i in 0..u.extras.len() { if u.extras[i].name.contains(word) { out.push(all.len() + i) } }
     out
 }
 
@@ -406,7 +445,7 @@ fn Ui.command(mut u: Ui, text: str) {
     let name = text[0..cut].clone()
     let rest = text[cut..text.len()].trim()
     // The worker does one thing at a time, so what it must do waits for the turn.
-    let busy = contains_word(["/models", "/login", "/logout", "/default-model", "/dir", "/net", "/rewind", "/replay", "/new", "/skills"], name)
+    let busy = contains_word(["/models", "/login", "/logout", "/default-model", "/dir", "/net", "/rewind", "/replay", "/new", "/skills", "/plugins"], name)
     if u.running && busy {
         u.note(.Warn, "$name works between turns · Esc stops this one")
         return
@@ -440,6 +479,7 @@ fn Ui.command(mut u: Ui, text: str) {
             "sandbox off: every command that is not read-only asks you first"
         }),
         "/skills" => u.jobs.push(.Skills),
+        "/plugins" => u.jobs.push(.Plugins),
         "/quiet" => {
             u.quiet = !u.quiet
             for b in mut u.blocks { b.width = 0 }
@@ -452,7 +492,12 @@ fn Ui.command(mut u: Ui, text: str) {
         "/clear" => u.blocks = [],
         "/help" => u.open_modal(.Help, 0),
         "/quit" | "/exit" => u.leave(),
-        _ => u.note(.Warn, "no command $name · /help lists them"),
+        _ => {
+            // The worker turns these into the prompt they stand for.
+            let bare = name[1..name.len()].clone().replace("skill:", "")
+            for c in u.extras { if c.name == "/$bare" || c.name.ends_with(":$bare") { u.start(text, false); return } }
+            u.note(.Warn, "no command $name · /help lists them")
+        }
     }
 }
 
@@ -567,9 +612,9 @@ pub fn Ui.key(mut u: Ui, code: u32, mods: u8) {
 
 /// Runs a command, or only completes it when it still needs an argument.
 pub fn Ui.choose_command(mut u: Ui, at: u64, complete: bool) {
-    let all = commands()
-    let name = all[at].name.clone()
-    if complete || all[at].args.starts_with("<") { u.input.set_text("$name "); return }
+    let c = u.command_at(at)
+    let name = c.name.clone()
+    if complete || c.args.starts_with("<") { u.input.set_text("$name "); return }
     u.input.clear()
     u.submit(name)
 }
@@ -647,6 +692,7 @@ fn Ui.modal_key(mut u: Ui, code: u32, mods: u8) {
         .Picker { items, .. } => filtered(items, u.filter).len(),
         .Approve { .. } => 3,
         .Skip => 2,
+        .Plugin { choices, .. } => choices.len(),
         .Ask { options, .. } => options.len(),
         _ => 0,
     }
@@ -663,6 +709,10 @@ fn Ui.modal_key(mut u: Ui, code: u32, mods: u8) {
     }
     if u.modal is .Help {
         if code == terminal.KEY_ENTER || code == 'q' { u.modal = .None }
+        return
+    }
+    if u.modal is .Plugin { .. } {
+        if code == terminal.KEY_ENTER { u.choose(u.sel) }
         return
     }
     if u.modal is .Skip {
@@ -705,12 +755,16 @@ pub fn Ui.choose(mut u: Ui, at: u64) {
                     let parts = value.split("\t")
                     if parts.len() == 2 { u.jobs.push(.Model { provider: parts[0].clone(), name: parts[1].clone(), save: false }) }
                 }
+                .Plugin => u.show_plugin(value),
                 .Login => u.ask_key(value),
                 .Logout => u.jobs.push(.SignOut(value)),
                 .Rewind => u.jobs.push(.Rewind(std.num.parse_u64(value) ?? 0)),
                 .Replay => { u.running = true; u.jobs.push(.Replay { path: value, speed: u.replay_speed }) }
             }
         }
+        .Plugin { id, values, .. } => if at < values.len() {
+            if values[at].is_empty() { u.jobs.push(.Plugins) } else { u.jobs.push(.SetPlugin { id, what: values[at].clone() }) }
+        },
         .Skip => u.settle_skip(at == 0),
         .Approve { .. } => u.answers.push(.Ruling(if at == 0 { .Once } else if at == 1 { .Always } else { .Deny })),
         .Ask { options, .. } => {
@@ -720,6 +774,20 @@ pub fn Ui.choose(mut u: Ui, at: u64) {
             u.answers.push(.Text(answer))
         }
         _ => {}
+    }
+}
+
+/// Opens one plugin. The highlighted choice never lets anything run that did not run before.
+fn Ui.show_plugin(mut u: Ui, id: str) {
+    for r in u.plugins.clone() {
+        if r.id != id { continue }
+        let choices: Vec<str> = ["back"]
+        let values: Vec<str> = [""]
+        if r.code && !r.trusted { choices.push("allow its code, too"); values.push("trust") }
+        if r.code && r.trusted { choices.push("stop its code, keep the rest"); values.push("on") }
+        if r.on { choices.push("switch off"); values.push("off") } else { choices.push("switch on, without code"); values.push("on") }
+        u.open_modal(.Plugin { id: r.id.clone(), title: r.title.clone(), detail: r.detail.clone(), choices, values }, 0)
+        return
     }
 }
 

@@ -217,7 +217,7 @@ test "local servers are asked what is loaded, gemini on its own page, others not
     let ps = "{\"models\":[{\"name\":\"m\",\"context_length\":8192}]}"
     let props = "{\"default_generation_settings\":{\"n_ctx\":2048}}"
     let local = Endpoint { name: "l", url: "http://127.0.0.1:1/v1", key: "" }
-    provide { Llm.Lists(bare, ps, props) } {
+    provide { Llm.Lists(bare, ps, props), Mcp.Off } {
         assert ask_window(local, "m") is .Some(8192)
         assert ask_window(local, "unloaded") is .Some(2048)
         assert ask_window(Endpoint { name: "o", url: "https://api.openai.com/v1", key: "k" }, "m") is .Some(0)

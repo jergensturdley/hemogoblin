@@ -1,0 +1,439 @@
+/// MCP servers from allowed plugins: programs spoken to over stdin and stdout, and addresses reached
+/// through curl. One thread owns the connections; the agent asks it over a channel.
+namespace hemo
+
+const PROTOCOL: str = "2025-06-18"
+const MOST_TOOLS: u64 = 80
+
+pub struct McpTool {
+    /// What the model calls it: `mcp__plugin_<plugin>_<server>__<tool>`.
+    pub name: str
+    pub tool: str
+    pub server: Server
+    pub about: str
+    pub schema: str
+}
+
+pub enum McpAsk {
+    Connect { server: Server, site: Site }
+    Call { server: Server, tool: str, args: str }
+    /// Closes every connection.
+    Hangup
+}
+
+pub struct McpReply {
+    pub ok: bool
+    pub text: str = ""
+    pub tools: Vec<McpTool> = []
+    /// The connection is gone; ask to connect again.
+    pub lost: bool = false
+}
+
+/// The way to MCP servers.
+pub service Mcp {
+    fn ask(a: McpAsk) -> McpReply;
+}
+
+/// Passes requests to the thread running [[switchboard]].
+pub layer Mcp.Line(asks: std.sync.Channel<McpAsk>, replies: std.sync.Channel<McpReply>): Mcp {
+    fn ask(a: McpAsk) -> McpReply {
+        let gone = McpReply { ok: false, text: "the MCP thread is gone" }
+        if asks.send(a.clone()) is .Err(_) { return gone }
+        match try replies.recv() { .Ok(r) => r.clone(), .Err(_) => gone }
+    }
+}
+
+pub layer Mcp.Off: Mcp {
+    fn ask(_a: McpAsk) -> McpReply { McpReply { ok: false, text: "no MCP connections here" } }
+}
+
+struct Link {
+    server: Server
+    /// The running program, or nothing for an address.
+    child: Vec<std.sys.IoChild> = []
+    buffer: std.bytes.Bytes
+    next: u64 = 0
+    /// Given by an HTTP server for the calls that follow.
+    session: str = ""
+    greeted: bool = false
+}
+
+/// Only letters, digits, `_` and `-`, and 64 of them at most, is what every provider takes.
+pub fn mcp_name(plugin: str, server: str, tool: str) -> str {
+    let safe = std.bytes.Bytes.new()
+    let full: [u8] = "mcp__plugin_${plugin}_${server}__$tool"
+    for b in full { safe.push_byte(if std.text.is_ascii_alnum(b) || b == '_' || b == '-' { b } else { '_' }) }
+    let name = lossy(safe.view_of())
+    if name.len() <= 64 { return name }
+    // The end tells tools apart, and the sum keeps two long names from becoming one.
+    let sum: u64 = 7
+    for b in safe.view_of() { sum = (sum * 31 + b.to_u64()) % 1_000_003 }
+    "mcp__${sum}_${name[(name.len() - 50)..name.len()]}"
+}
+
+/// Puts variables into a server's settings. `lacking` collects the ones that are not set.
+pub fn fill_vars(text: str, env: Vec<str>, mut lacking: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let at = text.find_from("$${", i) ?? text.len()
+        out.push(text[i..at])
+        if at >= text.len() { break }
+        let end = text.find_from("}", at) ?? text.len()
+        if end >= text.len() { out.push(text[at..text.len()]); break }
+        let inner = text[(at + 2)..end].clone()
+        let cut = inner.find(":-") ?? inner.len()
+        let name = inner[0..cut].clone()
+        let value: Option<str> = if cut < inner.len() { .Some(inner[(cut + 2)..inner.len()].clone()) } else { .None }
+        for e in env { if e.starts_with("$name=") { value = .Some(e[(name.len() + 1)..e.len()].clone()) } }
+        match value { .Some(v) => out.push(v), .None => lacking.push(name) }
+        i = end + 1
+    }
+    out
+}
+
+/// The server with its variables filled in, or what is missing.
+pub fn ready_server(site: Site, v: Server, env: Vec<str>) -> Result<Server, str> {
+    let lacking: Vec<str> = []
+    let r = v.clone()
+    r.command = fill_vars(fill_paths(site, v.command, "", v.root, v.data), env, mut lacking)
+    r.url = fill_vars(fill_paths(site, v.url, "", v.root, v.data), env, mut lacking)
+    for x in mut r.args { x = fill_vars(fill_paths(site, x, "", v.root, v.data), env, mut lacking) }
+    for x in mut r.env { x = fill_vars(fill_paths(site, x, "", v.root, v.data), env, mut lacking) }
+    for x in mut r.headers { x = fill_vars(fill_paths(site, x, "", v.root, v.data), env, mut lacking) }
+    if lacking.len() > 0 { return .Err("needs ${std.text.join(lacking, ", ")} to be set") }
+    if !r.url.is_empty() && !r.url.starts_with("https://") && !on_lan(r.url) { return .Err("its address is neither https nor on your network") }
+    .Ok(r)
+}
+
+priv fn request_line(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" }
+
+/// The answer to request `id` in one message; `None` when the message is something else.
+priv fn answer_in(v: std.json.Value, id: u64) -> Option<Result<std.json.Value, str>> {
+    if v.get_view("method") is .Some(_) || json_u64(v, "id") != id { return .None }
+    if v.get_view("error") is .Some(e) { return .Some(.Err(clip(json_text(e, "message"), 2000))) }
+    match v.get_view("result") { .Some(r) => .Some(.Ok(r.to_owned())), .None => .None }
+}
+
+priv fn Link.request(mut l: Link, site: Site, method: str, params: str, timeout_ms: u64) -> Result<std.json.Value, str> needs { std.sys.Process, std.sys.Clock, Hub } {
+    l.next += 1
+    let id = l.next
+    let line = request_line(id, method, params)
+    if l.child.len() == 0 { return l.post(site, line, id, timeout_ms) }
+    if !l.write("$line\n") { return .Err("the server stopped") }
+    let clock = std.time.Timer.start()
+    loop {
+        // Whole lines first, then more bytes.
+        let bytes = l.buffer.view_of()
+        let cut = bytes.len()
+        for i in 0..bytes.len() { if bytes[i] == '\n' { cut = i; break } }
+        if cut < bytes.len() {
+            let text = lossy(bytes[0..cut])
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(bytes[(cut + 1)..bytes.len()])
+            l.buffer = rest
+            let .Ok(v) = try std.json.Value.parse(text.trim()) else { continue }
+            if answer_in(v, id) is .Some(a) { return a.clone() }
+            // The server may ask, too. It gets an answer so that it does not wait.
+            if v.get_view("method") is .Some(_) && v.get_view("id") is .Some(theirs) {
+                let reply = if json_text(v, "method") == "ping" { "\"result\":{}" } else { "\"error\":{\"code\":-32601,\"message\":\"not supported\"}" }
+                let _ = l.write("{\"jsonrpc\":\"2.0\",\"id\":${theirs.encode()},$reply}\n")
+            }
+            continue
+        }
+        if Hub.cancelled() || clock.elapsed_ms() > timeout_ms {
+            let _ = l.write("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}\n")
+            return .Err(if Hub.cancelled() { "the user stopped the turn" } else { "no answer after ${timeout_ms / 1000}s" })
+        }
+        if l.buffer.len() > 16_000_000 { return .Err("the answer is too large") }
+        match try l.child[0].read_stdout_within(mut l.buffer, 100_000_000) {
+            .Ok(0) => return .Err("the server stopped"),
+            .Ok(_) => {}
+            .Err(e) => if !(e.kind is .TimedOut) { return .Err("the server stopped") },
+        }
+    }
+}
+
+priv fn Link.write(mut l: Link, text: str) -> bool { (try l.child[0].write_all(text)) is .Ok(_) }
+
+/// One request to an address. The answer comes as JSON or as an event stream.
+priv fn Link.post(mut l: Link, site: Site, body: str, id: u64, timeout_ms: u64) -> Result<std.json.Value, str> needs { std.sys.Process, std.sys.Clock, Hub } {
+    let c = ""
+    push_curl(mut c, "url", l.server.url)
+    for h in ["Content-Type: application/json", "Accept: application/json, text/event-stream"] { push_curl(mut c, "header", h) }
+    if l.greeted { push_curl(mut c, "header", "MCP-Protocol-Version: $PROTOCOL") }
+    if !l.session.is_empty() { push_curl(mut c, "header", "Mcp-Session-Id: ${l.session}") }
+    for h in l.server.headers { push_curl(mut c, "header", h) }
+    push_curl(mut c, "write-out", "\n$STATUS_TAG%{http_code} %header{mcp-session-id}\n")
+    push_curl(mut c, "data-binary", body)
+    let r = run_fed("/usr/bin/curl", ["--silent", "--show-error", "--connect-timeout", "10", "--proto", "=http,https", "--config", "-"], "/", site.env, c, timeout_ms, 16_000_000, true)
+    if r.stopped { return .Err("the user stopped the turn") }
+    if r.timed_out { return .Err("no answer after ${timeout_ms / 1000}s") }
+    let cut = r.out.rfind(STATUS_TAG) ?? r.out.len()
+    if cut == r.out.len() { return .Err(clip(r.err.trim(), 300)) }
+    let info = r.out[(cut + STATUS_TAG.len())..r.out.len()].trim().split(" ")
+    if info.len() > 1 && !info[1].is_empty() { l.session = info[1].clone() }
+    if info[0] == "401" || info[0] == "403" { return .Err("wants a sign-in, which only its own program can do; a server that takes a key in its settings works") }
+    if info[0] == "404" && !l.session.is_empty() { return .Err("the server stopped") }
+    let text = r.out[0..cut].clone()
+    // A notification is accepted without an answer.
+    if id == 0 { return .Ok(.Null) }
+    let whole = std.json.Value.parse(text.trim()) ?? std.json.Value.Null
+    if answer_in(whole, id) is .Some(a) { return a.clone() }
+    let data = ""
+    for line in "$text\n\n".split("\n") {
+        let t = line.replace("\r", "")
+        if t.starts_with("data:") { data.push(t[5..t.len()].trim()); continue }
+        if !t.is_empty() || data.is_empty() { continue }
+        let v = std.json.Value.parse(std.mem.replace(mut data, "")) ?? std.json.Value.Null
+        if answer_in(v, id) is .Some(a) { return a.clone() }
+    }
+    .Err("HTTP ${info[0]} without an answer")
+}
+
+priv fn Link.notify(mut l: Link, site: Site, method: str) needs { std.sys.Process, std.sys.Clock, Hub } {
+    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"$method\"}"
+    if l.child.len() == 0 { let _ = l.post(site, line, 0, 10_000) } else { let _ = l.write("$line\n") }
+}
+
+/// Greets the server and lists its tools.
+priv fn Link.greet(mut l: Link, site: Site) -> Result<Vec<McpTool>, str> needs { std.sys.Process, std.sys.Clock, Hub } {
+    let hello = "{\"protocolVersion\":\"$PROTOCOL\",\"capabilities\":{},\"clientInfo\":{\"name\":\"hemogoblin\",\"version\":\"$VERSION\"}}"
+    // The first start may download the server.
+    if l.request(site, "initialize", hello, 90_000) is .Err(why) { return .Err(why.clone()) }
+    l.greeted = true
+    l.notify(site, "notifications/initialized")
+    let tools: Vec<McpTool> = []
+    let cursor = ""
+    for _ in 0..20u64 {
+        let params = "{}"
+        if !cursor.is_empty() { params = "{\"cursor\":"; push_json(mut params, cursor); params.push("}") }
+        let page = match l.request(site, "tools/list", params, 30_000) { .Ok(p) => p.clone(), .Err(why) => return .Err(why.clone()) }
+        if page.get_view("tools") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(t) = list.at_view(i) else { continue }
+                let tool = json_text(t, "name")
+                if tool.is_empty() || tools.len() >= MOST_TOOLS { continue }
+                tools.push(McpTool { name: mcp_name(l.server.plugin, l.server.name, tool), tool, server: l.server.clone(), about: clip(clean(json_text(t, "description")), 1000), schema: plain_schema(t) })
+            }
+        }
+        cursor = json_text(page, "nextCursor")
+        if cursor.is_empty() { break }
+    }
+    .Ok(tools)
+}
+
+/// The tool's input schema without the `$$schema` line some providers refuse.
+priv fn plain_schema(tool: std.json.Value) -> str {
+    let empty = "{\"type\":\"object\",\"properties\":{}}"
+    let .Some(schema) = tool.get_view("inputSchema") else { return empty }
+    if !schema.is_object() { return empty }
+    let o = std.json.object()
+    let typed = false
+    for k in json_keys(schema) {
+        if k == "$$schema" { continue }
+        if k == "type" { typed = true }
+        if schema.get_view(k) is .Some(v) { o.push(k, v) }
+    }
+    if !typed { o.push("type", .Str("object")) }
+    o.finish().encode()
+}
+
+/// The text of a tool's result.
+priv fn result_text(v: std.json.Value) -> str {
+    let out = ""
+    if v.get_view("content") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(part) = list.at_view(i) else { continue }
+            if !out.is_empty() { out.push("\n") }
+            match json_text(part, "type") {
+                "text" => out.push(json_text(part, "text")),
+                "resource" => if part.get_view("resource") is .Some(r) { out.push(json_text(r, "text")) },
+                "resource_link" => out.push(json_text(part, "uri")),
+                kind => out.push("($kind left out: ${json_text(part, "mimeType")})"),
+            }
+        }
+    }
+    if out.trim().is_empty() { if v.get_view("structuredContent") is .Some(x) { out = x.encode() } }
+    if out.trim().is_empty() { "(no output)" } else { out }
+}
+
+priv fn hang_up(move l: Link) needs { std.sys.Process } {
+    let Link { child, .. } = move l
+    for c in move child { std.sys.IoChild.abort(move c) }
+}
+
+priv fn open_link(site: Site, v: Server) -> Result<Link, str> needs { std.sys.Fs, std.sys.Process } {
+    if v.command.is_empty() { return .Ok(Link { server: v.clone(), buffer: std.bytes.Bytes.new() }) }
+    let _ = try std.sys.Fs.make_dir_all("${site.home}/mcp-logs")
+    let log = "${data_dir(site, "${v.plugin}-${v.name}").replace("/plugin-data/", "/mcp-logs/")}.log"
+    // What it prints on stderr goes to a file, where a chatty server cannot block the pipe.
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "log=$$1; shift; exec \"$$@\" 2>\"$$log\"", "sh", log, "/usr/bin/env"]
+    for e in v.env { cmd.args.push(e.clone()) }
+    cmd.args.push(v.command.clone())
+    for a in v.args { cmd.args.push(a.clone()) }
+    cmd.cwd = site.workdir.clone()
+    let env = site.env.clone()
+    for (k, x) in [("CLAUDE_PROJECT_DIR", site.workdir.clone()), ("CLAUDE_PLUGIN_ROOT", v.root.clone()), ("CLAUDE_PLUGIN_DATA", v.data.clone())] { env.push("$k=$x") }
+    cmd.env = .Some(env)
+    match move (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(c) => .Ok(Link { server: v.clone(), child: [move c], buffer: std.bytes.Bytes.new() }),
+        .Err(e) => .Err("could not start: $e"),
+    }
+}
+
+/// Owns every connection until the channel closes.
+pub fn switchboard(asks: std.sync.Channel<McpAsk>, replies: std.sync.Channel<McpReply>) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let links: Vec<Link> = []
+    // Follows the project folder, which `/dir` can change.
+    let place = Site { workdir: "/", user_home: "/", home: "/" }
+    while (try asks.recv()).ok() is .Some(a) {
+        let reply = McpReply { ok: true }
+        match a {
+            .Hangup => {
+                let old = std.mem.replace(mut links, [])
+                for l in move old { hang_up(move l) }
+            }
+            .Connect { server, site } => {
+                place = site.clone()
+                match move open_link(site, server) {
+                    .Err(why) => reply = McpReply { ok: false, text: why },
+                    .Ok(link) => {
+                        let l = move link
+                        match l.greet(site) {
+                            .Ok(tools) => { reply.tools = tools.clone(); links.push(move l) }
+                            .Err(why) => { reply = McpReply { ok: false, text: why.clone() }; hang_up(move l) }
+                        }
+                    }
+                }
+            }
+            .Call { server, tool, args } => {
+                let at = links.len()
+                for i in 0..links.len() { if links[i].server.name == server.name && links[i].server.plugin == server.plugin { at = i } }
+                if at == links.len() { reply = McpReply { ok: false, text: "not connected", lost: true } } else {
+                    let params = "{\"name\":"
+                    push_json(mut params, tool)
+                    params.push(",\"arguments\":$args}")
+                    match links[at].request(place, "tools/call", params, 300_000) {
+                        .Ok(v) => reply = McpReply { ok: !json_bool(v, "isError"), text: result_text(v) },
+                        .Err(why) => {
+                            reply = McpReply { ok: false, text: why.clone(), lost: why == "the server stopped" }
+                            if reply.lost { if (try links.remove(at)) is .Ok(dead) { hang_up(move dead) } }
+                        }
+                    }
+                }
+            }
+        }
+        if replies.send(reply) is .Err(_) { break }
+    }
+    for l in move links { hang_up(move l) }
+}
+
+// ---- the agent's side ----
+
+/// Connects the allowed servers that are not connected yet. A server that failed is left alone until
+/// the plugins change.
+pub fn Session.connect(mut s: Session) needs { Mcp, Hub, std.sys.Clock } {
+    for v in s.shelf.servers.clone() {
+        let key = "${v.plugin}/${v.name}"
+        if contains_str(s.tried, key) { continue }
+        s.tried.push(key)
+        let place = if v.plugin == v.name { v.name.clone() } else { "${v.plugin} ${v.name}" }
+        let full = match ready_server(s.site, v, s.given_env) {
+            .Ok(r) => r.clone(),
+            .Err(why) => { s.tell(.Note { level: .Warn, text: "MCP server $place $why" }); continue }
+        }
+        s.tell(.Note { level: .Info, text: "connecting the MCP server $place" })
+        let r = Mcp.ask(.Connect { server: full, site: s.site.clone() })
+        if r.ok {
+            // The filled-in copy may hold keys, so the session keeps the original.
+            for t in r.tools { let mine = t.clone(); mine.server = v.clone(); s.mcp.push(mine) }
+            s.tell(.Note { level: .Good, text: "$place is connected · ${r.tools.len()} tools" })
+        } else { s.tell(.Note { level: .Warn, text: "MCP server $place: ${clip(clean(r.text), 300)}" }) }
+        if Hub.cancelled() { return }
+    }
+}
+
+/// Drops every connection, for when the plugins change or a conversation starts over.
+pub fn Session.disconnect(mut s: Session) needs { Mcp } {
+    if s.tried.len() > 0 { let _ = Mcp.ask(.Hangup) }
+    s.tried = []
+    s.mcp = []
+}
+
+pub fn Session.mcp_call(mut s: Session, name: str, args: std.json.Value) -> ToolResult needs { Mcp } {
+    for t in s.mcp.clone() {
+        if t.name != name { continue }
+        let r = Mcp.ask(.Call { server: t.server.clone(), tool: t.tool.clone(), args: args.encode() })
+        if r.lost {
+            // The next turn connects it again.
+            let gone = "${t.server.plugin}/${t.server.name}"
+            s.tried.retain { k => k != gone }
+            s.mcp.retain { x => "${x.server.plugin}/${x.server.name}" != gone }
+        }
+        return if r.ok { done(clip(r.text, MAX_OUTPUT)) } else { failed(clip(r.text, MAX_OUTPUT)) }
+    }
+    failed("unknown tool $name")
+}
+
+// ---- tests ----
+
+test "tool names fit every provider and stay apart" {
+    assert mcp_name("playwright", "playwright", "browser_click") == "mcp__plugin_playwright_playwright__browser_click"
+    assert mcp_name("a.b", "c d", "e") == "mcp__plugin_a_b_c_d__e"
+    let a = mcp_name("a-very-long-plugin-name", "and-a-long-server-name", "with_one_long_tool_name_x")
+    let b = mcp_name("b-very-long-plugin-name", "and-a-long-server-name", "with_one_long_tool_name_x")
+    assert a.len() <= 64 && b.len() <= 64 && a != b
+}
+
+test "settings take variables, and say which are missing" {
+    let lacking: Vec<str> = []
+    assert fill_vars("Bearer $${T} $${U:-none} $${T:-x}", ["T=abc"], mut lacking) == "Bearer abc none abc" && lacking.len() == 0
+    let site = Site { workdir: "/w", user_home: "/u", home: "/h" }
+    assert ready_server(site, Server { name: "s", url: "https://x.test", headers: ["A: $${NOPE}"] }, []) is .Err(_)
+    assert ready_server(site, Server { name: "s", url: "http://x.test/mcp" }, []) is .Err(_)
+    let r = ready_server(site, Server { name: "s", command: "$${CLAUDE_PLUGIN_ROOT}/run", root: "/r", env: ["K=$${T}"] }, ["T=1"])
+    assert r is .Ok(v) && v.command == "/r/run" && v.env[0] == "K=1"
+}
+
+/// A server that chats before it answers, asks a question back, and dies on demand.
+priv const TEST_SERVER: str = r#"import sys, json
+def out(o): print(json.dumps(o), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    k, i = m.get("method"), m.get("id")
+    if k == "initialize":
+        print("starting", flush=True)
+        out({"jsonrpc":"2.0","method":"notifications/message","params":{}})
+        out({"jsonrpc":"2.0","id":i,"result":{"protocolVersion":"2025-06-18","capabilities":{}}})
+    elif k == "tools/list" and not m["params"].get("cursor"):
+        out({"jsonrpc":"2.0","id":i,"result":{"tools":[{"name":"echo","description":"says it back","inputSchema":{"$schema":"x","type":"object","properties":{"t":{"type":"string"}}}}],"nextCursor":"2"}})
+    elif k == "tools/list":
+        out({"jsonrpc":"2.0","id":i,"result":{"tools":[{"name":"die"}]}})
+    elif k == "tools/call" and m["params"]["name"] == "echo":
+        out({"jsonrpc":"2.0","id":99,"method":"roots/list"})
+        r = json.loads(sys.stdin.readline())
+        out({"jsonrpc":"2.0","id":i,"result":{"content":[{"type":"text","text":m["params"]["arguments"]["t"] + " " + str(r["error"]["code"])},{"type":"image","mimeType":"image/png","data":"AA"}]}})
+    elif k == "tools/call":
+        sys.exit(1)
+"#
+
+test "a real server connects, answers and may die" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Hub.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("hemo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = std.sys.Fs.resolve(dir.path())?
+        std.sys.write_text("$w/s.py", TEST_SERVER)?
+        let site = Site { workdir: w.clone(), user_home: "/u", home: "$w/h", env: ["PATH=/usr/bin:/bin"] }
+        let v = Server { plugin: "p", name: "s", command: "python3", args: ["$w/s.py"] }
+        let .Ok(link) = move open_link(site, v) else { assert false; return }
+        let l = move link
+        let tools = match l.greet(site) { .Ok(t) => t.clone(), .Err(_) => [] }
+        assert tools.len() == 2 && tools[0].schema == "{\"type\":\"object\",\"properties\":{\"t\":{\"type\":\"string\"}}}"
+        let r = l.request(site, "tools/call", "{\"name\":\"echo\",\"arguments\":{\"t\":\"hi\"}}", 5000)
+        assert r is .Ok(x) && result_text(x) == "hi -32601\n(image left out: image/png)"
+        assert l.request(site, "tools/call", "{\"name\":\"die\"}", 5000) is .Err(why) && why == "the server stopped"
+        hang_up(move l)
+    }
+}

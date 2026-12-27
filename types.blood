@@ -85,6 +85,8 @@ pub struct ToolResult {
     pub change: Option<FileChange> = .None
     /// A default the harness picked because nobody answered.
     pub assumption: str = ""
+    /// What a plugin's hook adds for the model.
+    pub aside: str = ""
 }
 
 @derive(Copy, Eq, std.Json)
@@ -125,6 +127,18 @@ pub struct ProviderRow {
     pub custom: bool = false
 }
 
+/// One line of the plugin list.
+@derive(std.Json)
+pub struct PluginRow {
+    pub id: str
+    pub title: str
+    pub detail: str
+    pub on: bool
+    /// It has hooks or servers.
+    pub code: bool
+    pub trusted: bool
+}
+
 @derive(std.Json)
 pub enum Event {
     TurnStart { task: str, team: bool }
@@ -149,6 +163,9 @@ pub enum Event {
     SignedOut { provider: str }
     TurnDone { digest: Digest, report: str }
     Runs { paths: Vec<str>, titles: Vec<str> }
+    /// Commands and skills the user can start with a slash.
+    Extras { names: Vec<str>, hints: Vec<str>, abouts: Vec<str> }
+    Plugins { rows: Vec<PluginRow> }
     Status { locked: bool, model: str, endpoint: str, workdir: str, branch: str, sandboxed: bool, net: bool, context: u64 }
     /// Recorded events follow until `on` is false.
     Replay { on: bool }
@@ -191,6 +208,9 @@ pub enum Job {
     Replay { path: str, speed: u64 }
     Net { on: bool }
     Skills
+    Plugins
+    /// `what` is `on`, `off` or `trust`.
+    SetPlugin { id: str, what: str }
     Report
     Fresh
     Quit

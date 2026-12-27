@@ -1,4 +1,4 @@
-/// What Hemogoblin keeps in its own folder: settings, skills, replay logs, reports and incidents.
+/// What Hemogoblin keeps in its own folder: settings, replay logs, reports and incidents.
 /// Nothing here is written without passing through [[redact]].
 namespace hemo
 
@@ -19,62 +19,6 @@ pub fn save_settings(home: str, s: Settings) -> bool needs { std.sys.Fs } {
         std.sys.Fs.make_dir_all(home)?
         std.sys.write_text("$home/config.json", std.json.encode<Settings>(s))?
     }) is .Ok(_)
-}
-
-// ---- skills ----
-
-pub struct Skill {
-    pub name: str
-    pub about: str
-    pub path: str
-}
-
-fn front_matter(text: str, key: str) -> str {
-    let lines = text.split("\n")
-    if lines[0].trim() != "---" { return "" }
-    for i in 1..lines.len() {
-        let l = lines[i].trim()
-        if l == "---" { return "" }
-        if l.starts_with("$key:") { return std.text.trim_matches(l[(key.len() + 1)..l.len()].trim(), "\"") }
-    }
-    ""
-}
-
-/// Earlier roots win when two skills share a name. Project skills come last.
-pub fn find_skills(site: Site) -> Vec<Skill> needs { std.sys.Fs } {
-    let out: Vec<Skill> = []
-    for root in ["${site.home}/skills", "${site.user_home}/.skills", "${site.workdir}/.hemogoblin/skills", "${site.workdir}/skills"] {
-        for f in walk_files(root, root, 400) {
-            if leaf_name(f) != "SKILL.md" { continue }
-            let path = "$root/$f"
-            let text = read_opt(path) ?? ""
-            let name = front_matter(text, "name")
-            if name.is_empty() { name = leaf_name(std.path.parent(path) ?? "skill") }
-            let known = false
-            for s in out { if s.name == name { known = true } }
-            if !known { out.push(Skill { name, about: clip(front_matter(text, "description"), 240), path }) }
-        }
-    }
-    out
-}
-
-pub fn load_skill(skills: Vec<Skill>, name: str) -> ToolResult needs { std.sys.Fs } {
-    for s in skills {
-        if s.name == name { return done(clip(read_opt(s.path) ?? "", MAX_OUTPUT)) }
-    }
-    failed("no skill named $name")
-}
-
-pub fn install_skill(site: Site, name: str, content: str) -> ToolResult needs { std.sys.Fs } {
-    if name.is_empty() || name.len() > 64 { return failed("a skill name has 1 to 64 characters") }
-    let bs: [u8] = name
-    for b in bs { if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return failed("a skill name has only letters, digits, - and _") } }
-    let dir = "${site.home}/skills/$name"
-    let wrote = try {
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.write_text("$dir/SKILL.md", content)?
-    }
-    if wrote is .Ok(_) { done("installed $name") } else { failed("could not write $dir") }
 }
 
 // ---- replay logs ----
@@ -277,17 +221,5 @@ test "a logged run reads back without its secrets" {
         assert back.len() == 2 && back[1].ms == 9
         let runs = list_runs("/h")
         assert runs.len() == 1 && runs[0].title == "say \"hi\" [REDACTED]"
-    }
-}
-
-test "skills come from their front matter" {
-    provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/h/skills/tdd")?
-        std.sys.write_text("/h/skills/tdd/SKILL.md", "---\nname: tdd\ndescription: \"test first\"\n---\nbody")?
-        let site = Site { workdir: "/w", user_home: "/u", home: "/h" }
-        let s = find_skills(site)
-        assert s.len() == 1 && s[0].about == "test first"
-        assert load_skill(s, "tdd").output.ends_with("body")
-        assert !install_skill(site, "../x", "y").ok
     }
 }

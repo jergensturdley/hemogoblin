@@ -25,7 +25,7 @@ pub fn assess(name: str, args: std.json.Value) -> Risk {
         return assess_write(json_text(args, "path"), body)
     }
     // Both leave the machine or outlive the run.
-    if name == "web_fetch" || name == "install_skill" { return .High }
+    if name == "web_fetch" || name == "install_skill" || name.starts_with("mcp__") { return .High }
     if name == "read_file" { return if sensitive_path(json_text(args, "path")) { .High } else { .Low } }
     .Low
 }

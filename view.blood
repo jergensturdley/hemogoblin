@@ -401,18 +401,17 @@ fn status(mut u: Ui, mut v: tui.View<Msg>, w: u64) {
 }
 
 fn palette_view(u: Ui, menu: Vec<u64>, mut v: tui.View<Msg>, w: u64, most: u64) {
-    let all = commands()
     let from = if u.palette_sel >= most { u.palette_sel + 1 - most } else { 0 }
     v.col(tui.Box { width: .Fixed(w.to_u16()), background: ink(PANEL) }) { mut v =>
         for i in from..std.num.min(from + most, menu.len()) {
-            let c: view Command = all[menu[i]]
+            let c = u.command_at(menu[i])
             let bg = if i == u.palette_sel { 0x5A0F1Cu32 } else { PANEL }
             v.rich(row_of(w, bg)) { mut v =>
                 let left = "${c.name} ${c.args}"
                 v.span(if i == u.palette_sel { " ▌" } else { "  " }, strong(BLOOD, bg))
                 v.span(c.name, strong(BONE, bg))
                 v.span(" ${c.args}${" ".repeat(26u64.saturating_sub(text_width(left)))}", style(AMBER, bg))
-                v.span(c.about, style(DIM, bg))
+                v.span(fit(c.about, w.saturating_sub(std.num.max(26, text_width(left)) + 4)), style(DIM, bg))
             }
             v.on_click(.Command(menu[i]))
         }
@@ -471,11 +470,20 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
                 if lines.len() > most { v.text("… ${lines.len() - most} more lines", tui.TextOptions { foreground: ink(AMBER) }) }
                 v.spacer(.Fixed(1), .Fixed(1))
                 choice(mut v, inner, sel == 0, "y  allow once", 0)
-                choice(mut v, inner, sel == 1, if risk == .Critical { "a  allow once (critical calls always ask)" } else { "a  allow this exact call for the session" }, 1)
+                choice(mut v, inner, sel == 1, if risk == .Critical { "a  allow once (critical calls always ask)" } else if name.starts_with("mcp__") { "a  allow this tool for the session" } else { "a  allow this exact call for the session" }, 1)
                 choice(mut v, inner, sel == 2, "n  deny", 2)
                 if !u.skip { v.text("Shift-Tab skips permissions from now on", tui.TextOptions { foreground: ink(FAINT) }) }
             }
         }
+        .Plugin { title, detail, choices, .. } => dialog(mut v, w, title, BLOOD) { mut v =>
+            let lines: Vec<Line> = []
+            for l in detail.split("\n") { if l.is_empty() { lines.push(Line { fill: PANEL }) } else { lines.append_move(wrap_plain(l, inner, "", Pen { bg: PANEL })) } }
+            let most = std.num.clamp(rows.saturating_sub(12), 3, 24)
+            for i in 0..std.num.min(lines.len(), most) { draw_line(mut v, lines[i], inner) }
+            if lines.len() > most { v.text("… ${lines.len() - most} more lines: see the plugin's folder", tui.TextOptions { foreground: ink(AMBER) }) }
+            v.spacer(.Fixed(1), .Fixed(1))
+            for i in 0..choices.len() { choice(mut v, inner, i == sel, choices[i], i) }
+        },
         .Skip => dialog(mut v, w, "Skip permissions?", BLOOD) { mut v =>
             let lead = Pen { bg: PANEL }
             let text: Vec<Line> = wrap_plain("Commands, web fetches and file changes will run without asking, until you switch this off or leave.", inner, "", lead)
@@ -723,6 +731,30 @@ test "a question that arrives behind the confirmation is neither lost nor answer
     u.key(terminal.KEY_TAB, terminal.MOD_SHIFT)
     u.key('c', terminal.MOD_CTRL)
     assert u.stop && u.modal is .None && u.answers.len() == 1 && u.answers[0] is .Ruling(.Deny)
+}
+
+test "plugin commands can be found and run, and a plugin's code takes a deliberate yes" {
+    let u = Ui.new(false)
+    u.model = "m"
+    u.event(.Extras { names: ["superpowers:tdd", "hello", "help"], hints: ["", "<who>", ""], abouts: ["test first", "greets", "not the built-in one"] })
+    assert u.extras.len() == 2
+    u.input.set_text("/tdd")
+    assert u.palette().len() == 1 && u.command_at(u.palette()[0]).name == "/superpowers:tdd"
+    u.submit("/hello Ana")
+    assert u.jobs.len() == 1 && u.jobs[0] is .Turn { task, .. } && task == "/hello Ana"
+    u.running = false
+    u.jobs = []
+    u.event(.Plugins([PluginRow { id: "a@b", title: "a", detail: "runs x", on: true, code: true, trusted: false }]))
+    u.choose(0)
+    assert u.modal is .Plugin { .. } && u.sel == 0
+    // Enter alone goes back to the list.
+    u.now = 1000
+    u.key(terminal.KEY_ENTER, 0)
+    assert u.jobs.len() == 1 && u.jobs[0] is .Plugins
+    u.event(.Plugins([PluginRow { id: "a@b", title: "a", detail: "runs x", on: true, code: true, trusted: false }]))
+    u.choose(0)
+    u.choose(1)
+    assert u.jobs.len() == 2 && u.jobs[1] is .SetPlugin { id, what } && id == "a@b" && what == "trust"
 }
 
 test "clicking a tool opens its output" {

@@ -279,7 +279,7 @@ priv layer Llm.Hosts: Llm {
 }
 
 test "keys are checked first, saved, and forgotten" {
-    provide { std.sys.MemFs, Llm.Hosts } {
+    provide { std.sys.MemFs, Llm.Hosts, Mcp.Off } {
         let s = test_session()
         let or = find_provider("openrouter") ?? providers()[0].clone()
         assert try_provider(or, "wrong").bad_key
@@ -299,7 +299,7 @@ test "keys are checked first, saved, and forgotten" {
 }
 
 test "custom addresses are forgiving" {
-    provide { std.sys.MemFs, Llm.Hosts } {
+    provide { std.sys.MemFs, Llm.Hosts, Mcp.Off } {
         assert clean_url("localhost:8000/") == .Some("http://localhost:8000")
         assert clean_url("192.168.1.20:8000") == .Some("http://192.168.1.20:8000")
         assert clean_url("https://a.test/v1/chat/completions") == .Some("https://a.test/v1")
@@ -323,7 +323,7 @@ test "pasted keys lose their wrapping and cannot add a header" {
 }
 
 test "a damaged key file is never overwritten" {
-    provide { std.sys.MemFs, Llm.Hosts } {
+    provide { std.sys.MemFs, Llm.Hosts, Mcp.Off } {
         std.sys.Fs.make_dir_all("/h")?
         std.sys.write_text("/h/auth.json", "{oops")?
         let s = test_session()

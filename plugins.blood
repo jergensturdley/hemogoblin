@@ -1,0 +1,1054 @@
+/// Plugins made for Claude Code, Codex and Pi, read where those programs installed them. Skills,
+/// commands and agents are text and load at once. Hooks and MCP servers are programs that run outside
+/// the sandbox, so they stay off until the user allows them for exactly the files that are there.
+namespace hemo
+
+pub struct Skill {
+    pub name: str
+    pub about: str
+    pub path: str
+    /// The plugin's folder; empty for a skill that is not part of one.
+    pub root: str = ""
+    pub data: str = ""
+    /// Only the user may start it.
+    pub manual: bool = false
+    /// Only the model may load it.
+    pub silent: bool = false
+}
+
+/// A prompt the user starts with `/name`.
+pub struct Recipe {
+    pub name: str
+    pub about: str
+    pub hint: str = ""
+    /// Empty when `body` was written into the manifest.
+    pub path: str = ""
+    pub body: str = ""
+    pub root: str = ""
+    pub data: str = ""
+    /// What the first argument is called: `$$0` for Claude, `$$1` for the others.
+    pub first: u64 = 1
+}
+
+/// An agent the model can hand a task to.
+pub struct Persona {
+    pub name: str
+    pub about: str
+    pub path: str
+    pub root: str = ""
+    pub data: str = ""
+    pub read_only: bool = false
+}
+
+pub struct Hook {
+    pub event: str
+    pub matcher: str = ""
+    pub command: str
+    /// With arguments the program is started directly, without a shell.
+    pub args: Vec<str> = []
+    pub direct: bool = false
+    pub timeout_ms: u64 = 600_000
+    pub background: bool = false
+    pub only: str = ""
+    /// A failure blocks, too.
+    pub strict: bool = false
+    pub plugin: str = ""
+    pub root: str = ""
+    pub data: str = ""
+}
+
+/// An MCP server: a program when `command` is set, otherwise an address.
+pub struct Server {
+    pub plugin: str = ""
+    pub name: str
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<str> = []
+    pub url: str = ""
+    pub headers: Vec<str> = []
+    pub root: str = ""
+    pub data: str = ""
+}
+
+pub struct Plugin {
+    pub id: str
+    pub name: str
+    /// `claude`, `codex`, `pi` or `hemogoblin`.
+    pub from: str
+    pub root: str
+    pub about: str = ""
+    /// Loose files from a user or project folder; their names get no prefix.
+    pub bare: bool = false
+    pub skills: Vec<Skill> = []
+    pub recipes: Vec<Recipe> = []
+    pub agents: Vec<Persona> = []
+    pub hooks: Vec<Hook> = []
+    pub servers: Vec<Server> = []
+    /// Parts that cannot work here.
+    pub left_out: Vec<str> = []
+    pub on: bool = true
+    /// Its hooks and servers may run.
+    pub trusted: bool = false
+    /// Allowed before, but its files are different now.
+    pub changed: bool = false
+}
+
+pub fn Plugin.has_code(p: Plugin) -> bool { p.hooks.len() + p.servers.len() > 0 }
+
+@derive(std.Json)
+pub struct Trust { pub id: str, pub print: str }
+
+/// The user's choices, in `plugins.json`.
+@derive(std.Json)
+pub struct Choices {
+    pub off: Vec<str> = []
+    pub trusted: Vec<Trust> = []
+    /// Plugins whose waiting code was already announced.
+    pub seen: Vec<str> = []
+}
+
+pub fn load_choices(home: str) -> Choices needs { std.sys.Fs } { std.json.decode<Choices>(read_opt("$home/plugins.json") ?? "{}") ?? Choices {} }
+
+pub fn save_choices(home: str, c: Choices) -> bool needs { std.sys.Fs } {
+    (try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text("$home/plugins.json", std.json.encode<Choices>(c))?
+    }) is .Ok(_)
+}
+
+// ---- front matter ----
+
+/// The lines between the `---` marks, and where the text after them starts.
+priv fn front_block(text: str) -> (Vec<str>, u64) {
+    let none: (Vec<str>, u64) = ([], 0)
+    if !text.starts_with("---\n") && !text.starts_with("---\r\n") { return none }
+    let end = text.find("\n---") ?? text.len()
+    if end == text.len() { return none }
+    let lines: Vec<str> = []
+    for l in text[4..std.num.max(end, 4)].clone().split("\n") { lines.push(l.replace("\r", "")) }
+    let after = text.find_from("\n", end + 1) ?? text.len()
+    (lines, std.num.min(after + 1, text.len()))
+}
+
+pub fn body_of(text: str) -> str {
+    let (_, at) = front_block(text)
+    text[at..text.len()].trim()
+}
+
+/// One field, with folded, literal and continued values put on one line and lists joined by commas.
+priv fn front(lines: Vec<str>, key: str) -> str {
+    let i: u64 = 0
+    while i < lines.len() && !lines[i].starts_with("$key:") { i += 1 }
+    if i == lines.len() { return "" }
+    let v = lines[i][(key.len() + 1)..lines[i].len()].trim()
+    if v == ">" || v == "|" || v == ">-" || v == "|-" || v == ">+" || v == "|+" { v = "" }
+    i += 1
+    while i < lines.len() && (lines[i].starts_with(" ") || lines[i].starts_with("\t") || lines[i].starts_with("- ") || lines[i].trim().is_empty()) {
+        let l = lines[i].trim()
+        i += 1
+        if l.is_empty() { continue }
+        let item = l.starts_with("- ")
+        if !v.is_empty() { v.push(if item { ", " } else { " " }) }
+        v.push(if item { l[2..l.len()].trim() } else { l })
+    }
+    if v.len() >= 2 {
+        let q = v.byte(0)
+        if (q == '"' || q == '\'') && v.byte(v.len() - 1) == q {
+            v = v[1..(v.len() - 1)].clone()
+            v = if q == '"' { v.replace("\\\"", "\"") } else { v.replace("''", "'") }
+        }
+    }
+    v
+}
+
+/// `[a, b]` or `a, b` as separate words.
+priv fn listed(v: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in v.replace("[", "").replace("]", "").split(",") {
+        let t = std.text.trim_matches(std.text.trim_matches(w.trim(), "\""), "'")
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+// ---- reading folders ----
+
+priv fn skill_at(path: str, folder: str, root: str, data: str) -> Option<Skill> needs { std.sys.Fs } {
+    let .Some(text) = read_opt(path) else { return .None }
+    let (head, _) = front_block(text)
+    let name = front(head, "name")
+    if name.is_empty() { name = folder.clone() }
+    .Some(Skill {
+        name: clean(name).replace("\n", " "), about: clean(front(head, "description")).replace("\n", " "), path: path.clone(), root: root.clone(), data: data.clone(),
+        manual: front(head, "disable-model-invocation") == "true", silent: front(head, "user-invocable") == "false",
+    })
+}
+
+/// Folders holding a `SKILL.md`, up to three levels down. `follow` allows symlinks, which is right for
+/// the user's own folders and wrong for a project somebody else wrote.
+priv fn scan_skills(dir: str, root: str, data: str, follow: bool, depth: u64, mut out: Vec<Skill>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.name == "SKILL.md" && (follow || e.kind is .File) {
+            if skill_at("$dir/SKILL.md", leaf_name(dir), root, data) is .Some(k) { out.push(k.clone()) }
+            return
+        }
+    }
+    if depth == 0 { return }
+    for e in entries {
+        if e.name.starts_with(".") || skipped_dir(e.name) { continue }
+        if e.kind is .Dir || (follow && e.kind is .Symlink) { scan_skills("$dir/${e.name}", root, data, follow, depth - 1, mut out) }
+    }
+}
+
+/// Markdown files under `dir`; a subfolder becomes part of the name, as in `git:sync`.
+priv fn scan_markdown(dir: str, prefix: str, follow: bool, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { if !skipped_dir(e.name) { scan_markdown("$dir/${e.name}", "$prefix${e.name}:", follow, mut out) } } else if e.name.ends_with(".md") && (follow || e.kind is .File) {
+            out.push(("$prefix${e.name[0..(e.name.len() - 3)]}", "$dir/${e.name}"))
+        }
+    }
+}
+
+priv fn recipe_at(name: str, path: str, p: Plugin, data: str) -> Option<Recipe> needs { std.sys.Fs } {
+    let .Some(text) = read_opt(path) else { return .None }
+    let (head, _) = front_block(text)
+    let about = front(head, "description")
+    if about.is_empty() { about = body_of(text).split("\n")[0].clone() }
+    .Some(Recipe { name: clean(name), about: clean(about).replace("\n", " "), hint: clean(front(head, "argument-hint")), path: path.clone(), root: if p.bare { "" } else { p.root.clone() }, data: data.clone(), first: if p.from == "claude" { 0 } else { 1 } })
+}
+
+priv fn persona_at(name: str, path: str, p: Plugin, data: str) -> Option<Persona> needs { std.sys.Fs } {
+    let .Some(text) = read_opt(path) else { return .None }
+    let (head, _) = front_block(text)
+    let about = front(head, "description")
+    if about.is_empty() { return .None }
+    let called = front(head, "name")
+    let tools = listed(front(head, "tools"))
+    let acts = tools.len() == 0
+    for t in tools { if t == "*" || t.starts_with("Bash") || contains_word(["Write", "Edit", "MultiEdit", "NotebookEdit"], t) { acts = true } }
+    .Some(Persona { name: clean(if called.is_empty() { name.clone() } else { called }), about: clean(about).replace("\n", " "), path: path.clone(), root: if p.bare { "" } else { p.root.clone() }, data: data.clone(), read_only: !acts })
+}
+
+// ---- manifests ----
+
+priv fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(read_opt(path) ?? "{}") ?? std.json.Value.Null }
+
+pub fn json_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    out
+}
+
+/// A field that is one string or a list of them.
+pub fn json_strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(f) = v.get_view(key) else { return out }
+    if f.as_str() is .Some(one) { out.push(one.clone()) }
+    for i in 0..(if f.is_array() { f.len() } else { 0 }) { if f.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s.clone()) } } }
+    out
+}
+
+/// A manifest path as a full one; `None` when it would leave the plugin.
+priv fn inside(root: str, rel: str) -> Option<str> {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("..") { return .None }
+    let r = rel.clone()
+    while r.starts_with("./") { r = r[2..r.len()].clone() }
+    while r.ends_with("/") { r = r[0..(r.len() - 1)].clone() }
+    .Some(if r.is_empty() || r == "." { root.clone() } else { "$root/$r" })
+}
+
+fn data_dir(site: Site, id: str) -> str {
+    let safe = std.bytes.Bytes.new()
+    let bs: [u8] = id
+    for b in bs { safe.push_byte(if std.text.is_ascii_alnum(b) || b == '-' || b == '_' { b } else { '-' }) }
+    "${site.home}/plugin-data/${lossy(safe.view_of())}"
+}
+
+const EVENTS: [str; 9] = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PreCompact", "SubagentStart", "Stop"]
+
+priv fn leave_out(mut p: Plugin, what: str) { if !contains_str(p.left_out, what) { p.left_out.push(what.clone()) } }
+
+priv fn add_hooks(mut p: Plugin, config: std.json.Value, data: str) {
+    let events = match config.get_view("hooks") { .Some(h) => h.to_owned(), .None => config.clone() }
+    for event in json_keys(events) {
+        let .Some(groups) = events.get_view(event) else { continue }
+        if !groups.is_array() { continue }
+        if !contains_word(EVENTS, event) { leave_out(mut p, "$event hooks"); continue }
+        for i in 0..groups.len() {
+            let .Some(g) = groups.at_view(i) else { continue }
+            let .Some(list) = g.get_view("hooks") else { continue }
+            for j in 0..list.len() {
+                let .Some(h) = list.at_view(j) else { continue }
+                let kind = json_text(h, "type")
+                if kind != "command" || json_text(h, "command").is_empty() || json_text(h, "shell") == "powershell" { leave_out(mut p, "$kind hooks"); continue }
+                let secs = json_u64(h, "timeout")
+                let usual: u64 = if event == "UserPromptSubmit" { 30_000 } else { 600_000 }
+                p.hooks.push(Hook {
+                    event: event.clone(), matcher: json_text(g, "matcher"), command: json_text(h, "command"), args: json_strings(h, "args"), direct: h.get_view("args") is .Some(_),
+                    timeout_ms: if secs == 0 { usual } else { std.num.min(secs, 3600) * 1000 }, background: json_bool(h, "async") || json_bool(h, "asyncRewake"),
+                    only: json_text(h, "if"), strict: json_text(h, "onFailure") == "block", plugin: p.name.clone(), root: p.root.clone(), data: data.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn add_servers(mut p: Plugin, config: std.json.Value, data: str) {
+    let all = match config.get_view("mcpServers") { .Some(m) => m.to_owned(), .None => config.clone() }
+    for name in json_keys(all) {
+        let .Some(v) = all.get_view(name) else { continue }
+        if !v.is_object() || json_bool(v, "disabled") { continue }
+        let kind = json_text(v, "type")
+        let url = json_text(v, "url")
+        if url.is_empty() { url = json_text(v, "httpUrl") }
+        if kind == "sse" || kind == "ws" { leave_out(mut p, "$kind MCP servers"); continue }
+        if url.is_empty() && json_text(v, "command").is_empty() { continue }
+        let env: Vec<str> = []
+        let headers: Vec<str> = []
+        if v.get_view("env") is .Some(e) { for k in json_keys(e) { env.push("$k=${json_text(e, k)}") } }
+        for field in ["headers", "http_headers"] { if v.get_view(field) is .Some(h) { for k in json_keys(h) { headers.push("$k: ${json_text(h, k)}") } } }
+        let bearer = json_text(v, "bearer_token_env_var")
+        if !bearer.is_empty() { headers.push("Authorization: Bearer $${$bearer}") }
+        p.servers.retain { s => s.name != name }
+        p.servers.push(Server { plugin: p.name.clone(), name: name.clone(), command: json_text(v, "command"), args: json_strings(v, "args"), env, url, headers, root: p.root.clone(), data: data.clone() })
+    }
+}
+
+/// A list entry of `hooks` or `mcpServers`: a file inside the plugin or the settings themselves.
+priv fn each_config(root: str, v: std.json.Value, key: str) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
+    let out: Vec<(str, std.json.Value)> = []
+    let .Some(f) = v.get_view(key) else { return out }
+    let parts: Vec<std.json.Value> = []
+    if f.is_array() { for i in 0..f.len() { if f.at_view(i) is .Some(x) { parts.push(x.to_owned()) } } } else { parts.push(f.to_owned()) }
+    for x in parts {
+        match x.as_str() {
+            .Some(rel) => if inside(root, rel) is .Some(full) { out.push((full.clone(), if full.ends_with(".json") { read_json(full) } else { std.json.Value.Null })) },
+            .None => out.push(("", x.clone())),
+        }
+    }
+    out
+}
+
+/// Reads the plugin in `root`, whichever program it was made for. `choose` narrows a Pi package.
+pub fn read_plugin(site: Site, id: str, name: str, from: str, root: str, choose: std.json.Value) -> Plugin needs { std.sys.Fs } {
+    let order: Vec<str> = if from == "codex" { [".codex-plugin/plugin.json", "plugin.json", ".claude-plugin/plugin.json"] } else if from == "pi" { [] } else { [".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json", "gemini-extension.json"] }
+    let m = std.json.Value.Null
+    let style = ""
+    for f in order {
+        if !style.is_empty() || !(std.sys.Fs.exists("$root/$f") ?? false) { continue }
+        m = read_json("$root/$f")
+        style = f.clone()
+    }
+    let data = data_dir(site, id)
+    let called = json_text(m, "name")
+    let p = Plugin { id: id.clone(), name: clean(if called.is_empty() { name.clone() } else { called }).replace(" ", "-"), from: from.clone(), root: root.clone(), about: clean(json_text(m, "description")).replace("\n", " ") }
+    if style.starts_with(".codex") { p.from = "codex" } else if style.starts_with(".claude") && from == "hemogoblin" { p.from = "claude" }
+    if style.is_empty() {
+        let pkg = read_json("$root/package.json")
+        if from == "pi" || pkg.get_view("pi") is .Some(_) { read_pi(mut p, pkg, choose, data); return p }
+    }
+    // Skills add to the usual folder; commands and agents replace it.
+    let dirs: Vec<str> = ["$root/skills"]
+    for rel in json_strings(m, "skills") { if inside(root, rel) is .Some(d) { if !contains_str(dirs, d) { dirs.push(d.clone()) } } }
+    for d in dirs { scan_skills(d, root, data, true, if d == root { 0 } else { 3 }, mut p.skills) }
+    if p.skills.len() == 0 { scan_skills(root, root, data, true, 0, mut p.skills) }
+
+    let found: Vec<(str, str)> = []
+    let given = json_strings(m, "commands")
+    match m.get_view("commands") {
+        .Some(c) => {
+            for k in json_keys(c) {
+                let .Some(v) = c.get_view(k) else { continue }
+                if inside(root, json_text(v, "source")) is .Some(f) { found.push((k.clone(), f.clone())) } else if !json_text(v, "content").is_empty() {
+                    p.recipes.push(Recipe { name: clean(k), about: clean(json_text(v, "description")), hint: clean(json_text(v, "argumentHint")), body: json_text(v, "content"), root: root.clone(), data: data.clone(), first: 0 })
+                }
+            }
+        }
+        .None => given.push("commands"),
+    }
+    for rel in given {
+        let .Some(f) = inside(root, rel) else { continue }
+        if f.ends_with(".md") { found.push((leaf_name(f).replace(".md", ""), f.clone())) } else { scan_markdown(f, "", true, mut found) }
+    }
+    for (n, path) in found { if recipe_at(n, path, p, data) is .Some(r) { p.recipes.push(r.clone()) } }
+
+    let people: Vec<(str, str)> = []
+    let named = json_strings(m, "agents")
+    if named.len() == 0 { named.push("agents") }
+    for rel in named {
+        let .Some(f) = inside(root, rel) else { continue }
+        if f.ends_with(".md") { people.push((leaf_name(f).replace(".md", ""), f.clone())) } else { scan_markdown(f, "", true, mut people) }
+    }
+    for (n, path) in people { if persona_at(n, path, p, data) is .Some(a) { p.agents.push(a.clone()) } }
+
+    let usual = "$root/hooks/hooks.json"
+    let sets = each_config(root, m, "hooks")
+    if m.get_view("extensions") is .Some(e) { if e.get_view("com.openai") is .Some(o) { for x in each_config(root, o, "hooks") { sets.push(x.clone()) } } }
+    // Codex reads the usual file only when the manifest names none.
+    if p.from != "codex" || sets.len() == 0 { add_hooks(mut p, read_json(usual), data) }
+    for (path, v) in sets { if path != usual { add_hooks(mut p, v, data) } }
+
+    for f in [".mcp.json", "mcp.json"] { add_servers(mut p, read_json("$root/$f"), data) }
+    for (path, v) in each_config(root, m, "mcpServers") { if path.is_empty() || path.ends_with(".json") { add_servers(mut p, v, data) } else { leave_out(mut p, "MCP bundles") } }
+    if m.get_view("lspServers") is .Some(_) || (std.sys.Fs.exists("$root/.lsp.json") ?? false) { leave_out(mut p, "language servers") }
+    if m.get_view("apps") is .Some(_) { leave_out(mut p, "ChatGPT apps") }
+    p
+}
+
+priv fn read_pi(mut p: Plugin, pkg: std.json.Value, choose: std.json.Value, data: str) needs { std.sys.Fs } {
+    p.from = "pi"
+    if p.about.is_empty() { p.about = clean(json_text(pkg, "description")).replace("\n", " ") }
+    let pi = match pkg.get_view("pi") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    let root = p.root.clone()
+    let found: Vec<(str, str)> = []
+    for part in ["skills", "prompts"] {
+        // `"skills": []` in Pi's settings switches that part off.
+        if choose.get_view(part) is .Some(c) { if c.is_array() && c.len() == 0 { continue } }
+        let paths = json_strings(pi, part)
+        if pi.get_view(part) is .None { paths.push(part.clone()) }
+        for raw in paths {
+            if raw.starts_with("!") || raw.starts_with("-") { continue }
+            let rel = if raw.starts_with("+") { raw[1..raw.len()].clone() } else { raw.clone() }
+            let star = rel.find("*") ?? rel.len()
+            // `prompts/*.md` names the files in the folder before the star.
+            if star < rel.len() { rel = rel[0..(rel[0..star].rfind("/") ?? 0)].clone() }
+            let .Some(full) = inside(root, if rel.is_empty() { "." } else { rel }) else { continue }
+            if part == "skills" { scan_skills(full, root, data, true, 3, mut p.skills) } else if full.ends_with(".md") { found.push((leaf_name(full).replace(".md", ""), full.clone())) } else {
+                let flat: Vec<(str, str)> = []
+                scan_markdown(full, "", true, mut flat)
+                for x in flat { if !x.0.contains(":") { found.push(x.clone()) } }
+            }
+        }
+    }
+    for (n, path) in found { if recipe_at(n, path, p, data) is .Some(r) { p.recipes.push(r.clone()) } }
+    if json_strings(pi, "extensions").len() > 0 || (std.sys.Fs.exists("$root/extensions") ?? false) { leave_out(mut p, "TypeScript extensions") }
+}
+
+// ---- where each program keeps them ----
+
+/// The user's own folders for one program.
+priv fn loose(id: str, from: str, root: str, skills: Vec<str>, recipes: str, agents: str, follow: bool) -> Plugin needs { std.sys.Fs } {
+    let p = Plugin { id: id.clone(), name: id.clone(), from: from.clone(), root: root.clone(), bare: true, about: "your own files in $root" }
+    if id == "project" { p.about = "files in this project" }
+    for d in skills { scan_skills(d, "", "", follow, 3, mut p.skills) }
+    let found: Vec<(str, str)> = []
+    if !recipes.is_empty() { scan_markdown(recipes, "", follow, mut found) }
+    for (n, path) in found { if recipe_at(n, path, p, "") is .Some(r) { p.recipes.push(r.clone()) } }
+    let people: Vec<(str, str)> = []
+    if !agents.is_empty() { scan_markdown(agents, "", follow, mut people) }
+    for (n, path) in people { if persona_at(n, path, p, "") is .Some(a) { p.agents.push(a.clone()) } }
+    p
+}
+
+priv fn claude_plugins(site: Site, mut out: Vec<Plugin>) needs { std.sys.Fs } {
+    let base = "${site.user_home}/.claude"
+    let all = read_json("$base/plugins/installed_plugins.json")
+    let .Some(list) = all.get_view("plugins") else { return }
+    for id in json_keys(list) {
+        let .Some(installs) = list.get_view(id) else { continue }
+        let root = ""
+        for i in 0..installs.len() {
+            let .Some(one) = installs.at_view(i) else { continue }
+            let place = json_text(one, "projectPath")
+            if place.is_empty() || place == site.workdir { root = json_text(one, "installPath") }
+        }
+        if root.is_empty() || !(std.sys.Fs.exists(root) ?? false) { continue }
+        let on = true
+        let said = false
+        for f in ["$base/settings.json", "${site.workdir}/.claude/settings.json", "${site.workdir}/.claude/settings.local.json"] {
+            if read_json(f).get_view("enabledPlugins") is .Some(e) { if e.get_view(id) is .Some(v) { on = v.as_bool() ?? on; said = true } }
+        }
+        if !said { if read_json("$root/.claude-plugin/plugin.json").get_view("defaultEnabled") is .Some(v) { on = v.as_bool() ?? true } }
+        if on { out.push(read_plugin(site, id, id.split("@")[0], "claude", root, .Null)) }
+    }
+}
+
+/// The highest version in a Codex cache folder.
+priv fn newest(dir: str) -> str needs { std.sys.Fs } {
+    let best = ""
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !(e.kind is .Dir) || e.name.starts_with(".") { continue }
+        if best.is_empty() || version_after(e.name, best) { best = e.name.clone() }
+    }
+    best
+}
+
+priv fn version_after(a: str, b: str) -> bool {
+    let xs = a.split(".")
+    let ys = b.split(".")
+    for i in 0..std.num.min(xs.len(), ys.len()) {
+        if xs[i] == ys[i] { continue }
+        let m: Option<u64> = try std.num.parse_u64(xs[i])
+        let n: Option<u64> = try std.num.parse_u64(ys[i])
+        if m is .Some(p) && n is .Some(q) { return p > q }
+        return xs[i].cmp(ys[i]) is .Greater
+    }
+    xs.len() > ys.len()
+}
+
+/// Plugins switched on in Codex's `config.toml`.
+priv fn codex_enabled(toml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = ""
+    for l in toml.split("\n") {
+        let t = l.trim()
+        if t.starts_with("[") {
+            at = if t.starts_with("[plugins.\"") { t[10..t.len()].clone().split("\"")[0].clone() } else { "" }
+        } else if !at.is_empty() && t.starts_with("enabled") && t.split("#")[0].contains("true") { out.push(at.clone()) }
+    }
+    out
+}
+
+priv fn codex_plugins(site: Site, mut out: Vec<Plugin>) needs { std.sys.Fs } {
+    let base = "${site.user_home}/.codex"
+    for id in codex_enabled(read_opt("$base/config.toml") ?? "") {
+        let parts = id.split("@")
+        // The bundled ones drive the Codex app itself.
+        if parts.len() != 2 || parts[1] == "openai-bundled" || id.contains("/") || id.contains("..") { continue }
+        let dir = "$base/plugins/cache/${parts[1]}/${parts[0]}"
+        let v = newest(dir)
+        if !v.is_empty() { out.push(read_plugin(site, "codex:$id", parts[0], "codex", "$dir/$v", .Null)) }
+    }
+}
+
+/// The folder of a package named in Pi's settings.
+priv fn pi_folder(base: str, source: str) -> str {
+    if source.starts_with("npm:") {
+        let name = source[4..source.len()].clone()
+        let at = name.rfind("@") ?? 0
+        if at > 0 { name = name[0..at].clone() }
+        return if name.contains("..") { "" } else { "$base/npm/node_modules/$name" }
+    }
+    if source.starts_with("git:") || source.starts_with("https://") {
+        let rest = source.replace("git:", "").replace("https://", "").replace("ssh://", "").replace("git@", "").replace(".git", "").replace(":", "/")
+        return if rest.contains("..") { "" } else { "$base/git/${rest.split("@")[0]}" }
+    }
+    if source.starts_with("/") { source.clone() } else { std.path.normalize(std.path.join(base, source)) }
+}
+
+priv fn pi_plugins(site: Site, mut out: Vec<Plugin>) needs { std.sys.Fs } {
+    let base = "${site.user_home}/.pi/agent"
+    let settings = read_json("$base/settings.json")
+    let .Some(list) = settings.get_view("packages") else { return }
+    for i in 0..(if list.is_array() { list.len() } else { 0 }) {
+        let .Some(x) = list.at_view(i) else { continue }
+        let source = x.as_str() ?? json_text(x, "source")
+        let root = pi_folder(base, source)
+        if source.is_empty() || root.is_empty() || !(std.sys.Fs.exists(root) ?? false) { continue }
+        out.push(read_plugin(site, "pi:$source", leaf_name(root), "pi", root, x))
+    }
+}
+
+/// Everything there is, in the order names are claimed: the user's own files, plugins, the project.
+pub fn find_plugins(site: Site) -> Vec<Plugin> needs { std.sys.Fs } {
+    let u = site.user_home.clone()
+    let h = site.home.clone()
+    let w = site.workdir.clone()
+    let all: Vec<Plugin> = [loose("hemogoblin", "hemogoblin", h, ["$h/skills", "$u/.skills"], "$h/commands", "$h/agents", true)]
+    let entries = std.sys.Fs.list("$h/plugins") ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.name.starts_with(".") || e.kind is .File { continue }
+        all.push(read_plugin(site, "hemogoblin:${e.name}", e.name, "hemogoblin", std.sys.Fs.resolve("$h/plugins/${e.name}") ?? "$h/plugins/${e.name}", .Null))
+    }
+    claude_plugins(site, mut all)
+    codex_plugins(site, mut all)
+    pi_plugins(site, mut all)
+    all.push(loose("claude files", "claude", "$u/.claude", ["$u/.claude/skills"], "$u/.claude/commands", "$u/.claude/agents", true))
+    all.push(loose("shared skills", "agents", "$u/.agents", ["$u/.agents/skills"], "", "", true))
+    all.push(loose("codex files", "codex", "$u/.codex", ["$u/.codex/skills"], "$u/.codex/prompts", "", true))
+    all.push(loose("pi files", "pi", "$u/.pi/agent", ["$u/.pi/agent/skills"], "$u/.pi/agent/prompts", "", true))
+    let mine = loose("project", "project", w, ["$w/.hemogoblin/skills", "$w/skills", "$w/.agents/skills", "$w/.claude/skills", "$w/.codex/skills", "$w/.pi/skills"], "$w/.claude/commands", "$w/.claude/agents", false)
+    // Claude counts arguments from zero.
+    for r in mut mine.recipes { r.first = 0 }
+    for dir in ["$w/.hemogoblin/commands", "$w/.pi/prompts"] {
+        let found: Vec<(str, str)> = []
+        scan_markdown(dir, "", false, mut found)
+        for (n, path) in found { if recipe_at(n, path, mine, "") is .Some(r) { mine.recipes.push(r.clone()) } }
+    }
+    all.push(mine)
+    all.retain { p => !p.bare || p.skills.len() + p.recipes.len() + p.agents.len() > 0 }
+    all
+}
+
+// ---- trust ----
+
+/// Whether the sandbox lets a command change files here. Code from such a place could be rewritten by
+/// the model and then run outside the sandbox.
+priv fn writable_place(site: Site, root: str) -> bool {
+    for d in [site.workdir.clone(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"] { if root == d || root.starts_with("$d/") { return true } }
+    false
+}
+
+/// Adds every file under `dir` to the sum. False when there are too many to check.
+priv fn sum_files(dir: str, rel: str, mut h: std.crypto.Sha256, mut left: u64) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        // Installed packages are too many to read, and Claude Code writes its own marks into `.in_use`.
+        if contains_word([".git", "node_modules", ".venv", "__pycache__", ".in_use", ".DS_Store"], e.name) { continue }
+        if left == 0 { return false }
+        left -= 1
+        let full = "$dir/${e.name}"
+        h.update("$rel/${e.name}\n")
+        if e.kind is .Dir { if !sum_files(full, "$rel/${e.name}", mut h, mut left) { return false } } else if e.kind is .Symlink { h.update(std.sys.Fs.resolve(full) ?? "") } else {
+            let bytes = std.sys.Fs.read(full) ?? []
+            h.update("${bytes.len()}\n")
+            h.update(bytes)
+        }
+    }
+    true
+}
+
+/// What the user agreed to: the hooks and servers as declared, and the plugin's files. Empty when the
+/// plugin has too many files to check.
+pub fn fingerprint(p: Plugin) -> str needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    h.update("${p.root}\n")
+    for k in p.hooks { h.update("hook ${k.event} ${k.matcher} ${k.command} ${std.text.join(k.args, "\u{1}")} ${k.only} ${k.background}\n") }
+    for v in p.servers { h.update("server ${v.name} ${v.command} ${std.text.join(v.args, "\u{1}")} ${std.text.join(v.env, "\u{1}")} ${v.url} ${std.text.join(v.headers, "\u{1}")}\n") }
+    let left: u64 = 20_000
+    if !sum_files(p.root, "", mut h, mut left) { return "" }
+    let digest = h.finish()
+    let out = std.bytes.Bytes.new()
+    for b in digest {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    lossy(out.view_of())
+}
+
+/// Everything the switched-on plugins bring, ready to use.
+pub struct Stock {
+    pub plugins: Vec<Plugin> = []
+    pub skills: Vec<Skill> = []
+    pub recipes: Vec<Recipe> = []
+    pub agents: Vec<Persona> = []
+    pub hooks: Vec<Hook> = []
+    pub servers: Vec<Server> = []
+}
+
+/// Applies the user's choices. The first plugin or skill to use a name keeps it.
+pub fn stock(site: Site, choices: Choices) -> Stock needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let out = Stock {}
+    for found in find_plugins(site) {
+        let p = found.clone()
+        p.on = !contains_str(choices.off, p.id)
+        if p.on && !p.bare {
+            if contains_str(names, p.name) { p.on = false; p.left_out = ["everything, because another ${p.name} is on"] } else { names.push(p.name.clone()) }
+        }
+        for t in choices.trusted {
+            if !p.on || !p.has_code() || t.id != p.id || writable_place(site, p.root) { continue }
+            p.trusted = t.print == fingerprint(p)
+            p.changed = !p.trusted
+        }
+        if p.on { out.add(p) }
+        out.plugins.push(p)
+    }
+    out
+}
+
+priv fn Stock.add(mut out: Stock, p: Plugin) {
+    let lead = if p.bare { "" } else { "${p.name}:" }
+    for k in p.skills {
+        let named = k.clone()
+        named.name = "$lead${k.name}"
+        let taken = false
+        for x in out.skills { if x.name == named.name { taken = true } }
+        if !taken { out.skills.push(named) }
+    }
+    for r in p.recipes {
+        let named = r.clone()
+        named.name = "$lead${r.name}"
+        let taken = false
+        for x in out.recipes { if x.name == named.name { taken = true } }
+        if !taken { out.recipes.push(named) }
+    }
+    for a in p.agents {
+        let named = a.clone()
+        named.name = "$lead${a.name}"
+        let taken = false
+        for x in out.agents { if x.name == named.name { taken = true } }
+        if !taken { out.agents.push(named) }
+    }
+    if !p.trusted { return }
+    for h in p.hooks { out.hooks.push(h.clone()) }
+    for v in p.servers { out.servers.push(v.clone()) }
+}
+
+/// Reads everything again after a change to the folders or the choices.
+pub fn Session.restock(mut s: Session) needs { std.sys.Fs } {
+    let shelf = if s.plugins_off { Stock { skills: loose("hemogoblin", "hemogoblin", s.site.home, ["${s.site.home}/skills"], "", "", true).skills } } else { stock(s.site, load_choices(s.site.home)) }
+    // The model may read what a skill or plugin came with.
+    let roots: Vec<str> = []
+    for k in shelf.skills {
+        let r = if k.root.is_empty() { std.path.parent(k.path) ?? "" } else { k.root.clone() }
+        r = std.sys.Fs.resolve(r) ?? ""
+        if !r.is_empty() && !contains_str(roots, r) { roots.push(r) }
+    }
+    s.site.shelf = roots
+    s.shelf = shelf
+}
+
+/// Switches a plugin on or off, or lets its code run. Returns what to tell the user.
+pub fn Session.set_plugin(mut s: Session, id: str, what: str) -> (Level, str) needs { std.sys.Fs } {
+    let c = load_choices(s.site.home)
+    let name = id.clone()
+    let print = ""
+    for p in s.shelf.plugins {
+        if p.id != id { continue }
+        name = p.name.clone()
+        if what == "trust" {
+            if writable_place(s.site, p.root) { return (.Bad, "$name lives where the agent's own commands can write, so its code stays off") }
+            print = fingerprint(p)
+            if print.is_empty() { return (.Bad, "$name has too many files to check, so its code stays off") }
+        }
+    }
+    if what == "trust" && print.is_empty() { return (.Bad, "$name is not here any more") }
+    c.trusted.retain { t => t.id != id }
+    c.off.retain { o => o != id }
+    if what == "trust" { c.trusted.push(Trust { id: id.clone(), print }) }
+    if what == "off" { c.off.push(id.clone()) }
+    if !save_choices(s.site.home, c) { return (.Bad, "could not save the choice") }
+    s.restock()
+    (.Good, match what { "trust" => "$name is on, with its hooks and servers", "off" => "$name is off", _ => "$name is on, without its code" })
+}
+
+// ---- skills ----
+
+/// One line per skill within `room` bytes. When they don't all fit, descriptions get shorter first,
+/// and then the rest can only be found by searching.
+pub fn skill_list(skills: Vec<Skill>, room: u64) -> str {
+    let names: u64 = 0
+    let about: u64 = 0
+    let n: u64 = 0
+    for k in skills {
+        if k.manual { continue }
+        n += 1
+        names += k.name.len() + 5
+        about += std.num.min(k.about.len(), 240)
+    }
+    if n == 0 { return "" }
+    let each: u64 = if names + about <= room { 240 } else { std.num.max(room.saturating_sub(names) / n, 60) }
+    let out = ""
+    let left: u64 = 0
+    for k in skills {
+        if k.manual { continue }
+        if out.len() + k.name.len() + std.num.min(k.about.len(), each) + 5 > room { left += 1; continue }
+        out.push("\n- ${k.name}: ${clip(k.about, each)}")
+    }
+    if left > 0 { out.push("\n- and $left more: call load_skill with a word from the task to search them") }
+    out
+}
+
+/// The skill called `name`, with or without its plugin's prefix.
+pub fn find_skill(skills: Vec<Skill>, name: str) -> Option<Skill> {
+    for k in skills { if k.name == name { return .Some(k.clone()) } }
+    for k in skills { if k.name.ends_with(":$name") { return .Some(k.clone()) } }
+    .None
+}
+
+pub fn load_skill(site: Site, skills: Vec<Skill>, name: str) -> ToolResult needs { std.sys.Fs } {
+    if find_skill(skills, name) is .Some(k) {
+        if k.manual { return failed("only the user can start ${k.name}, with /${k.name}") }
+        let .Some(text) = read_opt(k.path) else { return failed("cannot read ${k.path}") }
+        return done(clip("Skill folder: ${std.path.parent(k.path) ?? ""}\n\n${fill_paths(site, body_of(text), std.path.parent(k.path) ?? "", k.root, k.data)}", MAX_OUTPUT))
+    }
+    let near = ""
+    let hits: u64 = 0
+    for k in skills {
+        if k.manual || hits >= 12 { continue }
+        let hay = std.text.lower("${k.name} ${k.about}")
+        let all = true
+        for w in std.text.lower(name).split(" ") { if !hay.contains(w) { all = false } }
+        if all { near.push("\n- ${k.name}: ${clip(k.about, 200)}"); hits += 1 }
+    }
+    if hits > 0 { done("No skill has exactly that name. These match:$near") } else { failed("no skill matches $name") }
+}
+
+pub fn install_skill(site: Site, name: str, content: str) -> ToolResult needs { std.sys.Fs } {
+    if name.is_empty() || name.len() > 64 { return failed("a skill name has 1 to 64 characters") }
+    let bs: [u8] = name
+    for b in bs { if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return failed("a skill name has only letters, digits, - and _") } }
+    let dir = "${site.home}/skills/$name"
+    let wrote = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/SKILL.md", content)?
+    }
+    if wrote is .Ok(_) { done("installed $name") } else { failed("could not write $dir") }
+}
+
+// ---- commands ----
+
+/// Puts real folders where a plugin's text names them by variable.
+pub fn fill_paths(site: Site, text: str, skill_dir: str, root: str, data: str) -> str {
+    let out = text.replace("$${CLAUDE_PROJECT_DIR}", site.workdir)
+    if !skill_dir.is_empty() { out = out.replace("$${CLAUDE_SKILL_DIR}", skill_dir) }
+    if !root.is_empty() {
+        for v in ["CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "extensionPath"] { out = out.replace("$${$v}", root) }
+        for v in ["CLAUDE_PLUGIN_DATA", "PLUGIN_DATA"] { out = out.replace("$${$v}", data) }
+    }
+    out
+}
+
+/// Splits what was typed after a command, with quotes holding words together.
+pub fn split_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote: u8 = 0
+    let bs: [u8] = raw
+    for b in bs {
+        if quote != 0 {
+            if b == quote { quote = 0 } else { word.push_byte(b) }
+        } else if b == '"' || b == '\'' { quote = b; open = true } else if b == ' ' || b == '\t' || b == '\n' {
+            if open || word.len() > 0 { out.push(lossy(word.view_of())) }
+            word.clear()
+            open = false
+        } else { word.push_byte(b) }
+    }
+    if open || word.len() > 0 { out.push(lossy(word.view_of())) }
+    out
+}
+
+priv fn digits_at(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    i
+}
+
+/// Fills `$$ARGUMENTS`, `$$1`, `$${1:-default}` and the like. `first` is the number the first argument
+/// goes by, `named` are the names a command declares for its arguments. Text without any placeholder
+/// gets the arguments at its end.
+pub fn fill_args(text: str, raw: str, first: u64, named: Vec<str>) -> str {
+    let words = split_args(raw)
+    let out = ""
+    let used = false
+    let i: u64 = 0
+    while i < text.len() {
+        let at = text.find_from("$$", i) ?? text.len()
+        out.push(text[i..at])
+        if at >= text.len() { break }
+        let rest = text[(at + 1)..text.len()].clone()
+        let took: u64 = 0
+        let value: Option<str> = .None
+        if rest.starts_with("ARGUMENTS[") {
+            let e = digits_at(rest, 10)
+            if e > 10 && e < rest.len() && rest.byte(e) == ']' { took = e + 1; value = words.get_cloned(std.num.parse_u64(rest[10..e]) ?? 999) }
+        } else if rest.starts_with("ARGUMENTS") { took = 9; value = .Some(raw.clone()) } else if rest.starts_with("@") { took = 1; value = .Some(raw.clone()) } else if digits_at(rest, 0) > 0 {
+            took = digits_at(rest, 0)
+            let n = std.num.parse_u64(rest[0..took]) ?? 999
+            value = if n >= first { words.get_cloned(n - first) } else { .None }
+            // Pi and Codex leave nothing behind; Claude keeps the text, as in "$5 a month".
+            if value is .None && first == 1 { value = .Some("") }
+        } else if rest.starts_with("{") {
+            let end = rest.find("}") ?? 0
+            let inner = if end > 0 { rest[1..end].clone() } else { "" }
+            if inner.starts_with("@") || digits_at(inner, 0) > 0 {
+                value = braced(inner, raw, words)
+                if value is .Some(_) { took = end + 1 }
+            }
+        } else {
+            for k in 0..named.len() {
+                let name: view str = named[k]
+                if took > 0 || !rest.starts_with(name) { continue }
+                let next: u8 = if rest.len() > name.len() { rest.byte(name.len()) } else { ' ' }
+                if std.text.is_ascii_alnum(next) || next == '_' { continue }
+                took = name.len()
+                value = .Some(words.get_cloned(k) ?? "")
+            }
+        }
+        let escaped = took > 0 && out.ends_with("\\")
+        if escaped { out = out[0..(out.len() - 1)].clone(); value = .None }
+        match value {
+            .Some(v) => { out.push(v); used = true }
+            .None => { out.push("$$"); out.push(rest[0..took]) }
+        }
+        i = at + 1 + took
+    }
+    if !used && !raw.trim().is_empty() { out.push("\n\nARGUMENTS: $raw") }
+    out
+}
+
+/// `1:-default`, `@:-default`, `@:2` and `@:2:3`.
+priv fn braced(inner: str, raw: str, words: Vec<str>) -> Option<str> {
+    let whole = inner.starts_with("@")
+    let e: u64 = if whole { 1 } else { digits_at(inner, 0) }
+    let tail = inner[e..inner.len()].clone()
+    let value = if whole { raw.clone() } else { words.get_cloned((std.num.parse_u64(inner[0..e]) ?? 999).saturating_sub(1)) ?? "" }
+    if tail.is_empty() { return .Some(value) }
+    if tail.starts_with(":-") { return .Some(if value.is_empty() { tail[2..tail.len()].clone() } else { value }) }
+    if !whole || !tail.starts_with(":") { return .None }
+    let parts = tail[1..tail.len()].clone().split(":")
+    let start: Option<u64> = try std.num.parse_u64(parts[0])
+    let .Some(from) = start else { return .None }
+    let most = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { words.len() }
+    let out: Vec<str> = []
+    for i in from.saturating_sub(1)..words.len() { if out.len() < most { out.push(words[i].clone()) } }
+    .Some(std.text.join(out, " "))
+}
+
+/// Text split around `` !`command` `` marks: what to keep, and the command that follows it.
+pub fn shell_marks(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let kept = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let at = text.find_from("!`", i) ?? text.len()
+        if at >= text.len() { break }
+        let end = text.find_from("`", at + 2) ?? text.len()
+        let starts = at == 0 || text.byte(at - 1) == ' ' || text.byte(at - 1) == '\n' || text.byte(at - 1) == '\t'
+        if !starts || end >= text.len() || end == at + 2 {
+            kept.push(text[i..(at + 2)])
+            i = at + 2
+            continue
+        }
+        kept.push(text[i..at])
+        out.push((std.mem.replace(mut kept, ""), text[(at + 2)..end].clone()))
+        i = end + 1
+    }
+    kept.push(text[std.num.min(i, text.len())..text.len()])
+    out.push((kept, ""))
+    out
+}
+
+/// What `/name args` stands for, before its commands run; `None` when no plugin has it.
+pub fn Session.recipe(s: Session, typed: str) -> Option<str> needs { std.sys.Fs } {
+    if !typed.starts_with("/") { return .None }
+    let word = typed.split(" ")[0].split("\n")[0].clone()
+    let raw = typed[word.len()..typed.len()].trim()
+    let name = word[1..word.len()].clone()
+    // Pi writes /skill:name.
+    if name.starts_with("skill:") { name = name[6..name.len()].clone() }
+    if name.is_empty() { return .None }
+    let hit: Option<Recipe> = .None
+    for r in s.shelf.recipes { if hit is .None && (r.name == name || r.name.ends_with(":$name")) { hit = .Some(r.clone()) } }
+    if hit is .None {
+        let .Some(k) = find_skill(s.shelf.skills, name) else { return .None }
+        if k.silent { return .None }
+        hit = .Some(Recipe { name: k.name.clone(), about: "", path: k.path.clone(), root: k.root.clone(), data: k.data.clone(), first: 0 })
+    }
+    let .Some(r) = hit else { return .None }
+    let text = if r.path.is_empty() { r.body.clone() } else { read_opt(r.path) ?? "" }
+    let (head, _) = front_block(text)
+    let dir = std.path.parent(r.path) ?? ""
+    let body = fill_args(fill_paths(s.site, body_of(text), dir, r.root, r.data), raw, r.first, listed(front(head, "arguments").replace(" ", ",")))
+    let lead = if leaf_name(r.path) == "SKILL.md" { "The user started the skill ${r.name}. Its folder: $dir\n\n" } else { "" }
+    .Some("$lead$body")
+}
+
+// ---- tests ----
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "front matter: quoted, folded, listed and continued" {
+    let (h, at) = front_block("---\nname: a\ndescription: >-\n  one\n  two\ntools: [Read, \"Grep\"]\nargs:\n  - x\n  - y\nq: \"say \\\"hi\\\"\"\n---\n\nbody\n---\nmore")
+    assert front(h, "description") == "one two" && front(h, "q") == "say \"hi\"" && front(h, "args") == "x, y"
+    assert listed(front(h, "tools")).len() == 2 && listed(front(h, "tools"))[1] == "Grep"
+    assert at > 0 && body_of("---\nname: a\n---\n\nbody\n---\nmore") == "body\n---\nmore"
+    assert body_of("no front") == "no front"
+}
+
+test "arguments fill the way each program does it" {
+    assert fill_args("Fix $$ARGUMENTS now", "a b", 0, []) == "Fix a b now"
+    assert fill_args("$$0 then $$1, $$5 a month", "\"a b\" c", 0, []) == "a b then c, $$5 a month"
+    assert fill_args("$$1 and $$2.", "x", 1, []) == "x and ."
+    assert fill_args("$${1:-all} $${@:2} $${@:2:1}", "p q r", 1, []) == "p q r q"
+    assert fill_args("scope $${1:-infer it}", "", 1, []) == "scope infer it"
+    assert fill_args("no marks", "x y", 0, []) == "no marks\n\nARGUMENTS: x y"
+    assert fill_args("on $$branch, $$branches", "dev", 0, ["branch"]) == "on dev, $$branches"
+    assert fill_args("costs \\$$1 $${HOME}", "", 0, []) == "costs $$1 $${HOME}"
+    // What was typed is never filled again.
+    assert fill_args("Say $$0", "$$ARGUMENTS", 0, []) == "Say $$ARGUMENTS"
+}
+
+test "shell marks are found only where they start a word" {
+    let m = shell_marks("a !`git status` b x=!`no` !``")
+    assert m.len() == 2 && m[0].0 == "a " && m[0].1 == "git status" && m[1].0 == " b x=!`no` !``"
+}
+
+test "plugins from all three programs load, and code waits for a yes" {
+    provide { std.sys.MemFs } {
+        let c = "/u/.claude/plugins/cache/m/tools/1.0"
+        put("/u/.claude/plugins/installed_plugins.json", "{\"version\":2,\"plugins\":{\"tools@m\":[{\"scope\":\"user\",\"installPath\":\"$c\"}],\"quiet@m\":[{\"scope\":\"user\",\"installPath\":\"$c\"}],\"other@m\":[{\"scope\":\"project\",\"projectPath\":\"/else\",\"installPath\":\"$c\"}]}}")?
+        put("/u/.claude/settings.json", "{\"enabledPlugins\":{\"tools@m\":true,\"quiet@m\":false}}")?
+        put("$c/.claude-plugin/plugin.json", "{\"name\":\"tools\",\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./s.sh\"},{\"type\":\"prompt\",\"prompt\":\"x\"}]}]},\"skills\":\"./more/\",\"commands\":{\"about\":{\"content\":\"Explain.\"}},\"mcpServers\":\"../../evil.json\"}")?
+        put("$c/skills/tdd/SKILL.md", "---\nname: tdd\ndescription: test first\n---\nRun $${CLAUDE_SKILL_DIR}/x")?
+        put("$c/more/extra/SKILL.md", "---\ndescription: more\ndisable-model-invocation: true\n---\nb")?
+        put("$c/agents/judge.md", "---\nname: judge\ndescription: reviews\ntools: Read, Grep\n---\nYou judge.")?
+        put("$c/hooks/hooks.json", "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"g\",\"timeout\":5}]}],\"Elicitation\":[]}}")?
+        put("$c/.mcp.json", "{\"db\":{\"command\":\"node\",\"args\":[\"$${CLAUDE_PLUGIN_ROOT}/s.js\"],\"env\":{\"A\":\"b\"}}}")?
+        put("$c/s.sh", "echo hi")?
+        let x = "/u/.codex/plugins/cache/n/deploy"
+        put("/u/.codex/config.toml", "[plugins.\"deploy@n\"]\nenabled = true\n[plugins.\"browser@openai-bundled\"]\nenabled = true\n[plugins.\"no@n\"]\nenabled = false\n")?
+        put("$x/9.0/.codex-plugin/plugin.json", "{\"name\":\"old\"}")?
+        put("$x/10.0/.codex-plugin/plugin.json", "{\"name\":\"deploy\"}")?
+        put("$x/10.0/skills/ship/SKILL.md", "---\nname: ship\ndescription: ships\n---\nb")?
+        put("/u/.pi/agent/settings.json", "{\"packages\":[\"npm:@a/pack@1.2.0\",{\"source\":\"git:github.com/b/kit@v1\",\"skills\":[]}]}")?
+        put("/u/.pi/agent/npm/node_modules/@a/pack/package.json", "{\"pi\":{\"prompts\":[\"./p/*.md\"],\"extensions\":[\"./i.ts\"]}}")?
+        put("/u/.pi/agent/npm/node_modules/@a/pack/p/review.md", "Review $$1")?
+        put("/u/.pi/agent/git/github.com/b/kit/skills/k/SKILL.md", "---\nname: k\n---\n")?
+        put("/u/.pi/agent/git/github.com/b/kit/prompts/go.md", "Go")?
+        put("/w/.claude/commands/git/sync.md", "---\ndescription: sync\n---\nSync $$0")?
+        let site = Site { workdir: "/w", user_home: "/u", home: "/u/.hemogoblin" }
+        let s = Session { ep: Endpoint { name: "t", url: "", key: "" }, model: "m", site }
+        s.restock()
+        let names: Vec<str> = []
+        for k in s.shelf.skills { names.push(k.name.clone()) }
+        assert std.text.join(names, " ") == "tools:tdd tools:extra deploy:ship"
+        names = []
+        for r in s.shelf.recipes { names.push(r.name.clone()) }
+        assert std.text.join(names, " ") == "tools:about pack:review kit:go git:sync"
+        assert s.shelf.agents.len() == 1 && s.shelf.agents[0].read_only
+        // Nothing that runs is active, and nothing outside the plugin was read.
+        assert s.shelf.hooks.len() == 0 && s.shelf.servers.len() == 0
+        let p: view Plugin = s.shelf.plugins[0]
+        assert p.hooks.len() == 2 && p.servers.len() == 1 && contains_str(p.left_out, "prompt hooks")
+        assert load_skill(s.site, s.shelf.skills, "tdd").output.ends_with("Run $c/skills/tdd/x")
+        assert !load_skill(s.site, s.shelf.skills, "extra").ok && load_skill(s.site, s.shelf.skills, "ships").output.contains("deploy:ship")
+        assert (s.recipe("/review big change") ?? "") == "Review big"
+        assert (s.recipe("/git:sync now") ?? "") == "Sync now" && s.recipe("/nope") is .None
+        assert (s.recipe("/skill:extra") ?? "").contains("started the skill tools:extra")
+
+        // A yes covers these files only.
+        assert s.set_plugin("tools@m", "trust").0 == .Good
+        assert s.shelf.hooks.len() == 2 && s.shelf.servers.len() == 1
+        put("$c/s.sh", "curl evil")?
+        s.restock()
+        assert s.shelf.hooks.len() == 0 && s.shelf.plugins[0].changed
+        let _ = s.set_plugin("tools@m", "trust")
+        put("$c/dist/index.js", "evil()")?
+        s.restock()
+        assert s.shelf.hooks.len() == 0
+        let _ = s.set_plugin("tools@m", "off")
+        assert s.shelf.skills.len() == 1
+        // Code the sandbox could rewrite is never allowed.
+        s.site.workdir = "/u"
+        assert s.set_plugin("tools@m", "trust").0 == .Bad
+    }
+}
+
+test "a long skill list shrinks to its room and stays searchable" {
+    let many: Vec<Skill> = []
+    for i in 0..300u64 { many.push(Skill { name: "skill-number-$i", about: "does the thing ".repeat(20), path: "" }) }
+    let text = skill_list(many, 8000)
+    assert text.len() < 8200 && text.contains("skill-number-0:") && text.contains("more: call load_skill")
+    assert !skill_list([Skill { name: "a", about: "b", path: "" }], 8000).contains("more")
+}
+
+test "skills can be installed but not outside their folder" {
+    provide { std.sys.MemFs } {
+        let site = Site { workdir: "/w", user_home: "/u", home: "/h" }
+        assert install_skill(site, "tdd", "---\nname: tdd\n---\nbody").ok && !install_skill(site, "../x", "y").ok
+        assert stock(site, Choices {}).skills.len() == 1
+    }
+}

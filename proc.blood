@@ -130,6 +130,63 @@ fn collect(move child: std.sys.IoChild, timeout_ms: u64) -> RunResult needs { st
     RunResult { code, output }
 }
 
+/// What a program that was fed something on stdin said.
+pub struct Fed {
+    pub code: i64 = -1
+    pub out: str = ""
+    pub err: str = ""
+    pub timed_out: bool = false
+    pub stopped: bool = false
+}
+
+/// Runs a program with `input` on its stdin. Returns when the program ends, even if something it
+/// started still holds the output open. `stoppable` lets the user end it early.
+pub fn run_fed(program: str, args: Vec<str>, cwd: str, env: Vec<str>, input: str, timeout_ms: u64, most: u64, stoppable: bool) -> Fed needs { std.sys.Process, std.sys.Clock, Hub } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = std.num.max(timeout_ms, 1) * 1_000_000
+    if env.len() > 0 { cmd.env = .Some(env.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => return Fed { code: 127, err: "could not start $program: $e" } }
+    let clock = std.time.Timer.start()
+    // A program may answer without reading its input.
+    let _ = try child.write_all(input)
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let r = Fed {}
+    let gone = false
+    loop {
+        if stoppable && Hub.cancelled() { r.stopped = true; break }
+        if clock.elapsed_ms() > timeout_ms { r.timed_out = true; break }
+        let before = out.len()
+        let ended = match try child.read_stdout_within(mut out, 50_000_000) { .Ok(n) => n == 0, .Err(e) => !(e.kind is .TimedOut) }
+        if out.len() > most { r.err = "too much output"; break }
+        let exit = try child.try_wait()
+        if exit is .Ok(.Some(x)) {
+            // What was printed just before the end is still in the pipe.
+            if out.len() > before && !ended { continue }
+            r.code = match x { .Code(c) => c.to_i64(), .Signal(n) => 128 + n.to_i64(), _ => -1 }
+            gone = true
+            break
+        }
+        if ended { std.time.sleep(std.time.millis(5)) }
+    }
+    if gone {
+        while (try child.read_stderr_within(mut err, 20_000_000)) is .Ok(n) { if n == 0 || err.len() > most { break } }
+        r.err = lossy(err.view_of())
+    }
+    r.out = lossy(out.view_of())
+    // Background programs it left behind stay; anything else goes.
+    if gone {
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(e) => { let std.sys.IoDetachError { child: left, .. } = move e; std.sys.IoChild.abort(move left) }
+        }
+    } else { std.sys.IoChild.abort(move child) }
+    r
+}
+
 test "child environments lose their secrets" {
     let env = scrub_env(["PATH=/bin", "OPENAI_API_KEY=x", "gh_token=y", "HOME=/u"])
     assert env.len() == 2 && env[0] == "PATH=/bin" && env[1] == "HOME=/u"
@@ -149,6 +206,17 @@ test "tethered commands keep their output, exit code and time limit" {
         assert slow.timed_out && slow.output.starts_with("a\n")
         let big = run_tethered("/bin/sh", ["-c", "yes | head -c 200000"], "/", [], 5000)
         assert big.ok() && big.output.contains("more bytes dropped") && big.output.len() < 41_000
+    }
+}
+
+test "a fed program gets its input, and both outputs come back" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Hub.Silent } {
+        let r = run_fed("/bin/sh", ["-c", "cat; echo bad >&2; exit 2"], "/", [], "hello", 5000, 1000, true)
+        assert r.code == 2 && r.out == "hello" && r.err == "bad\n"
+        assert run_fed("/bin/sh", ["-c", "exit 0"], "/", [], "x".repeat(300_000), 5000, 1000, true).code == 0
+        assert run_fed("/bin/sh", ["-c", "sleep 9"], "/", [], "", 300, 1000, true).timed_out
+        assert run_fed("/bin/sh", ["-c", "yes | head -c 200000"], "/", [], "", 5000, 1_000_000, true).out.len() == 200_000
+        assert run_fed("/nowhere", [], "/", [], "", 300, 1000, true).code == 127
     }
 }
 

@@ -28,6 +28,8 @@ pub struct Options {
     net: bool,
     @cli.Command(help: "Run commands without the sandbox; each one then needs approval")
     no_sandbox: bool,
+    @cli.Command(help: "Load nothing made for Claude Code, Codex or Pi")
+    no_plugins: bool,
     @cli.Command(help: "Do not write the HTML run report")
     no_report: bool,
     @cli.Command(help: "Keep every run report instead of only the last")
@@ -98,9 +100,10 @@ pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.
         net: o.net,
         codegraph: std.sys.Fs.exists("$workdir/.codegraph") ?? false,
     }
-    let skills = find_skills(site)
     let s = Session {
-        ep: Endpoint { name: "", url: "", key: "" }, model: "", site, skills, vault,
+        ep: Endpoint { name: "", url: "", key: "" }, model: "", site, vault,
+        plugins_off: o.no_plugins,
+        given_env: std.sys.inherited_env(),
         env_keys: env_credentials(),
         ask_at: parse_risk(o.ask_at)?,
         max_steps: std.num.max(o.max_steps, 1),
@@ -116,6 +119,7 @@ pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.
         for c in s.vault { if key.is_empty() && c.url == base { key = c.key.clone() } }
         s.extra = .Some(Endpoint { name: url_place(base), url: base, key })
     }
+    s.restock()
     s.ep = choose_endpoint(s, o, saved)?
     let same = s.ep.name == saved.provider || (!saved.url.is_empty() && s.ep.url == saved.url)
     s.model = if !o.model.is_empty() { o.model.clone() } else if same { saved.model.clone() } else { "" }
@@ -180,7 +184,11 @@ pub fn doctor(s: Session) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.C
         }
     }
     line.push("git       ${if git_dirty(s.site) is .Some(_) { "repository" } else { "not a repository: command edits are tracked by scanning files" }}\n")
-    line.push("skills    ${s.skills.len()}\ncodegraph ${if s.site.codegraph { "indexed" } else { "no index" }}\n")
+    let on: u64 = 0
+    let code: u64 = 0
+    for p in s.shelf.plugins { if !p.bare && p.on { on += 1; if p.trusted { code += 1 } } }
+    line.push("plugins   $on on${if code > 0 { ", $code with hooks or servers allowed" } else { "" }}\n")
+    line.push("skills    ${s.shelf.skills.len()} · ${s.shelf.recipes.len()} commands · ${s.shelf.agents.len()} agents\ncodegraph ${if s.site.codegraph { "indexed" } else { "no index" }}\n")
     let _ = try std.sys.Stdio.write_out(line)
     ok
 }

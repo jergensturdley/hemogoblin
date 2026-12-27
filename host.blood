@@ -35,6 +35,53 @@ fn tell_status(s: Session) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clo
     Hub.emit(.Status { locked: s.locked(), model: s.model.clone(), endpoint: s.ep.name.clone(), workdir: s.site.workdir.clone(), branch: clean(branch_of(s)), sandboxed: s.site.sandboxed, net: s.site.net, context: s.shown_context() })
 }
 
+/// Tells the interface which commands and skills can be typed.
+fn tell_extras(s: Session) needs { Hub } {
+    let names: Vec<str> = []
+    let hints: Vec<str> = []
+    let abouts: Vec<str> = []
+    for r in s.shelf.recipes { names.push(r.name.clone()); hints.push(r.hint.clone()); abouts.push(r.about.clone()) }
+    for k in s.shelf.skills { if !k.silent && !contains_str(names, k.name) { names.push(k.name.clone()); hints.push(""); abouts.push(k.about.clone()) } }
+    Hub.emit(.Extras { names, hints, abouts })
+}
+
+/// The plugin list, with what each one would run spelled out.
+fn plugin_rows(s: Session) -> Vec<PluginRow> {
+    let rows: Vec<PluginRow> = []
+    for p in s.shelf.plugins {
+        let has: Vec<str> = []
+        for (n, what) in [(p.skills.len(), "skill"), (p.recipes.len(), "command"), (p.agents.len(), "agent"), (p.hooks.len(), "hook"), (p.servers.len(), "server")] { if n > 0 { has.push("$n $what${if n == 1 { "" } else { "s" }}") } }
+        if has.len() == 0 { has.push(if p.left_out.len() > 0 { "nothing usable: only ${std.text.join(p.left_out, ", ")}" } else { "nothing usable here" }) }
+        let state = if !p.on { "○" } else if p.has_code() && !p.trusted { "◐" } else { "●" }
+        let detail = "${p.about}\n\nfrom ${p.from} · ${p.root}\n${std.text.join(has, " · ")}"
+        if p.left_out.len() > 0 { detail.push("\nleft out: ${std.text.join(p.left_out, ", ")}") }
+        if p.changed { detail.push("\n\nIts files changed since you allowed its code, so the code is off again.") }
+        if p.has_code() { detail.push("\n\nIts code runs with your account's full access, outside the sandbox:") }
+        for h in p.hooks { detail.push("\n  ${h.event}${if h.matcher.is_empty() { "" } else { " (${h.matcher})" }}: ${h.command} ${std.text.join(h.args, " ")}") }
+        for v in p.servers { detail.push("\n  server ${v.name}: ${if v.url.is_empty() { "${v.command} ${std.text.join(v.args, " ")}" } else { v.url.clone() }}")
+            // A setting that names a variable of the user's may be handing over a key.
+            for x in v.env { if x.contains("$${") { detail.push("\n    gets $x") } }
+            for x in v.headers { if x.contains("$${") { detail.push("\n    gets $x") } }
+        }
+        let where = if p.bare { "" } else { "  ${p.from}" }
+        rows.push(PluginRow { id: p.id.clone(), title: "$state ${p.name}$where · ${std.text.join(has, ", ")}", detail: clean(detail), on: p.on, code: p.has_code(), trusted: p.trusted })
+    }
+    rows
+}
+
+/// Mentions plugins whose code is waiting for a yes, each one once.
+fn tell_waiting(s: Session) needs { Hub, std.sys.Fs } {
+    let c = load_choices(s.site.home)
+    let fresh: Vec<str> = []
+    for p in s.shelf.plugins {
+        if p.changed { note(.Warn, "${p.name} changed since you allowed its code, so the code is off · /plugins") }
+        if p.on && p.has_code() && !p.trusted && !contains_str(c.seen, p.id) { c.seen.push(p.id.clone()); fresh.push(p.name.clone()) }
+    }
+    if fresh.len() == 0 { return }
+    let _ = save_choices(s.site.home, c)
+    note(.Info, "${std.text.join(fresh, ", ")}: skills and commands work; hooks and servers wait for your OK · /plugins")
+}
+
 fn note(level: Level, text: str) needs { Hub } { Hub.emit(.Note { level, text: text.clone() }) }
 
 /// Plays a recorded run back at `speed`, with long gaps cut short. Nothing is executed.
@@ -142,7 +189,7 @@ fn use_model(mut s: Session, provider: str, name: str, save: bool) needs { Hub, 
 }
 
 /// Does one job; false ends the worker.
-fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -> bool needs { Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -> bool needs { Mcp, Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match j {
         .Turn { task, team } => { s.turn(task, team); tell_status(s) }
         .Refresh => { let _ = watch.send(s.watched()) }
@@ -172,7 +219,9 @@ fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -
                 // Recorded changes belong to the old folder.
                 for t in mut s.turns { t.changes = [] }
                 s.allowed = []
-                s.skills = find_skills(s.site)
+                s.disconnect()
+                s.restock()
+                tell_extras(s)
                 s.notice = "The project folder is now $real."
                 tell_status(s)
                 note(.Good, "working in $real")
@@ -199,10 +248,22 @@ fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -
             note(if on { .Warn } else { .Good }, if on { "network on: sandboxed commands can reach the internet" } else { "network off" })
         }
         .Skills => {
-            s.skills = find_skills(s.site)
-            let text = if s.skills.len() == 0 { "no skills · put one in ${s.site.home}/skills/<name>/SKILL.md" } else { "${s.skills.len()} skills" }
-            for k in s.skills { text.push("\n${k.name}  ${clip(k.about, 90)}") }
+            s.restock()
+            tell_extras(s)
+            let n = s.shelf.skills.len()
+            let text = if n == 0 { "no skills · put one in ${s.site.home}/skills/<name>/SKILL.md" } else { "$n skills · type / and part of a name to start one" }
+            for i in 0..std.num.min(n, 60) { text.push("\n${s.shelf.skills[i].name}  ${clip(s.shelf.skills[i].about, 90)}") }
+            if n > 60 { text.push("\n… and ${n - 60} more") }
             note(.Info, text)
+        }
+        .Plugins => { s.restock(); tell_extras(s); Hub.emit(.Plugins(plugin_rows(s))) }
+        .SetPlugin { id, what } => {
+            // Hooks speak up when a conversation starts, so the new set gets to do that again.
+            s.farewell("other")
+            s.disconnect()
+            let (level, text) = s.set_plugin(id, what)
+            note(level, text)
+            tell_extras(s)
         }
         .Report => {
             let path = "${s.site.home}/last-run.html"
@@ -213,6 +274,7 @@ fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -
             }
         }
         .Fresh => {
+            s.farewell("clear")
             s.messages = []
             s.turns = []
             s.allowed = []
@@ -220,13 +282,15 @@ fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -
             s.trace = []
             s.logged = 0
         }
-        .Quit => return false,
+        .Quit => { s.farewell("prompt_input_exit"); return false }
     }
     true
 }
 
-fn worker(move s: Session, jobs: std.sync.Channel<Job>, watch: std.sync.Channel<Vec<Endpoint>>) needs { Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn worker(move s: Session, jobs: std.sync.Channel<Job>, watch: std.sync.Channel<Vec<Endpoint>>) needs { Mcp, Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     tell_status(s)
+    tell_extras(s)
+    tell_waiting(s)
     if !s.site.sandboxed { note(.Warn, "no sandbox: every command that is not read-only will ask you first") }
     let _ = watch.send(s.watched())
     s.learn_window()
@@ -284,6 +348,10 @@ pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     defer std.sync.Channel.release(watch)
     let answers = std.sync.Channel.new<Answer>(0)
     defer std.sync.Channel.release(answers)
+    let asks = std.sync.Channel.new<McpAsk>(0)
+    defer std.sync.Channel.release(asks)
+    let replies = std.sync.Channel.new<McpReply>(0)
+    defer std.sync.Channel.release(replies)
     let stop = Shared.new_atomic<bool>(false)
     defer Shared.release_atomic(move stop)
     // Unlike `stop`, which Esc sets, this one only goes up once.
@@ -299,7 +367,10 @@ pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     let status = 1i32
     scope {
         let agent = fork {
-            provide { Hub.Screen(inbox, waker, answers, stop), Llm.Curl } { worker(session.clone(), jobs, watch) }
+            provide { Hub.Screen(inbox, waker, answers, stop), Llm.Curl, Mcp.Line(asks, replies) } { worker(session.clone(), jobs, watch) }
+        }
+        let lines = fork {
+            provide { Hub.Screen(inbox, waker, answers, stop) } { switchboard(asks, replies) }
         }
         let every = o.poll * 1000
         let scout = fork {
@@ -320,6 +391,10 @@ pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(inbox)
         std.tasks.Task.join_ok(move agent)
+        // Only now: the agent may still have been talking to a server.
+        std.sync.Channel.close(asks)
+        std.sync.Channel.close(replies)
+        std.tasks.Task.join_ok(move lines)
         std.tasks.Task.join_ok(move scout)
     }
     if status == 0 { 0 } else { 1 }

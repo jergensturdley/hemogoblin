@@ -1,7 +1,7 @@
 /// `hemo`: Hemogoblin, a terminal coding agent.
 namespace hemo
 
-fn run_plain(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { BadOption } {
+fn run_plain(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { BadOption } {
     provide { Hub.Plain, Llm.Curl } {
         let s = open_session(o)?
         if o.doctor { return if doctor(s) { 0 } else { 1 } }
@@ -9,7 +9,20 @@ fn run_plain(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
         if task.trim().is_empty() { fail BadOption { message: "give a task, or run without --print for the interface" } }
         if s.locked() { fail BadOption { message: "${if s.ep.name.is_empty() { "no provider" } else { "no key for ${s.ep.name}" }}: run hemo and use /login, or set a key such as OPENAI_API_KEY" } }
         if s.model.is_empty() { s.model = pick_model(s)? }
-        s.turn(task, o.team)
+        if s.shelf.servers.len() == 0 { provide { Mcp.Off } { s.turn(task, o.team) } } else {
+            let asks = std.sync.Channel.new<McpAsk>(0)
+            defer std.sync.Channel.release(asks)
+            let replies = std.sync.Channel.new<McpReply>(0)
+            defer std.sync.Channel.release(replies)
+            scope {
+                let lines = fork { provide { Hub.Plain } { switchboard(asks, replies) } }
+                provide { Mcp.Line(asks, replies) } { s.turn(task, o.team) }
+                std.sync.Channel.close(asks)
+                std.sync.Channel.close(replies)
+                std.tasks.Task.join_ok(move lines)
+            }
+        }
+        s.farewell("other")
         if s.turns[0].status == "done" { 0 } else { 1 }
     }
 }

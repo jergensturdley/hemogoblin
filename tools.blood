@@ -14,9 +14,11 @@ pub struct Site {
     pub sandboxed: bool = false
     pub net: bool = false
     pub codegraph: bool = false
+    /// Folders of installed skills and plugins, which may be read and never written.
+    pub shelf: Vec<str> = []
 }
 
-const TOOLS_READ: str = r#"{"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file in the project, optionally a line range.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","description":"1-based first line"},"end_line":{"type":"integer","description":"1-based last line, inclusive"}},"required":["path"]}}},{"type":"function","function":{"name":"list_files","description":"List files under a project folder, skipping .git, node_modules and build output.","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"search_files","description":"Search file contents with an extended regular expression.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"load_skill","description":"Load the full instructions of an installed skill.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#
+const TOOLS_READ: str = r#"{"type":"function","function":{"name":"read_file","description":"Read a UTF-8 text file in the project, optionally a line range.","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","description":"1-based first line"},"end_line":{"type":"integer","description":"1-based last line, inclusive"}},"required":["path"]}}},{"type":"function","function":{"name":"list_files","description":"List files under a project folder, skipping .git, node_modules and build output.","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"search_files","description":"Search file contents with an extended regular expression.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"load_skill","description":"Load the full instructions of an installed skill. With a word instead of a name, searches the skills.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"#
 
 const TOOLS_ACT: str = r#",{"type":"function","function":{"name":"write_file","description":"Create a file or replace all of it. Prefer edit_file for an existing file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit_file","description":"Replace one exact piece of text in a file. old_text must occur exactly once, so include enough surrounding lines.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}}},{"type":"function","function":{"name":"run_bash","description":"Run a shell command in the project folder. Writes outside the project and network access are normally blocked by a sandbox.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","description":"Default 60, at most 600"}},"required":["command"]}}},{"type":"function","function":{"name":"web_fetch","description":"Fetch one public web page as text. Redirects are reported, not followed.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},{"type":"function","function":{"name":"ask_user","description":"Ask the user to decide something only they can decide.","parameters":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"},"description":"2 to 6 short choices, recommended first"}},"required":["question"]}}},{"type":"function","function":{"name":"install_skill","description":"Save a new skill for future runs. Only when the user asked for it.","parameters":{"type":"object","properties":{"name":{"type":"string"},"content":{"type":"string","description":"The whole SKILL.md"}},"required":["name","content"]}}}"#
 
@@ -39,8 +41,9 @@ pub fn target_of(name: str, args: std.json.Value) -> str {
         "web_fetch" => "url",
         "ask_user" => "question",
         "load_skill" | "install_skill" => "name",
+        "run_agent" => "agent",
         "codegraph" => "input",
-        _ => "path",
+        _ => if name.starts_with("mcp__") { return clip(args.encode(), 200) } else { "path" },
     }
     json_text(args, key).replace("\n", " ⏎ ")
 }
@@ -76,6 +79,18 @@ fn reach(site: Site, path: str) -> Result<str, str> needs { std.sys.Fs } {
     }
 }
 
+/// [[reach]] for reading, which also allows the folders skills and plugins came in.
+fn reach_read(site: Site, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let r = reach(site, path)
+    if r is .Err(_) && path.starts_with("/") {
+        for root in site.shelf {
+            let real = std.sys.Fs.resolve(path) ?? ""
+            if real == root || real.starts_with("$root/") { return .Ok(real) }
+        }
+    }
+    r
+}
+
 fn read_opt(full: str) -> Option<str> needs { std.sys.Fs } {
     try {
         Option.Some(std.sys.Fs.read_text(full)?)
@@ -87,7 +102,7 @@ fn read_opt(full: str) -> Option<str> needs { std.sys.Fs } {
 
 pub fn read_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Fs } {
     let path = json_text(args, "path")
-    let .Ok(full) = reach(site, path) else { return failed("$path is outside the project or behind a symlink") }
+    let .Ok(full) = reach_read(site, path) else { return failed("$path is outside the project or behind a symlink") }
     let .Some(text) = read_opt(full) else { return failed("cannot read $path as text") }
     let first = std.num.max(json_u64(args, "start_line"), 1)
     let last = json_u64(args, "end_line")
@@ -168,8 +183,9 @@ pub fn walk_files(workdir: str, dir: str, max: u64) -> Vec<str> needs { std.sys.
 
 pub fn list_tool(site: Site, args: std.json.Value) -> ToolResult needs { std.sys.Fs } {
     let path = json_text(args, "path")
-    let .Ok(full) = reach(site, if path.is_empty() { "." } else { path }) else { return failed("$path is outside the project or behind a symlink") }
-    let files = walk_files(site.workdir, full, 1000)
+    let .Ok(full) = reach_read(site, if path.is_empty() { "." } else { path }) else { return failed("$path is outside the project or behind a symlink") }
+    let within = full == site.workdir || full.starts_with("${site.workdir}/")
+    let files = walk_files(if within { site.workdir.clone() } else { full.clone() }, full, 1000)
     if files.len() == 0 { return done("(no files)") }
     let out = std.text.join(files, "\n")
     if files.len() >= 1000 { out.push("\n…(first 1000 files; list a subfolder for more)") }

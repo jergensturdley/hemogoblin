@@ -1,0 +1,276 @@
+/// Runs the hooks of allowed plugins, speaking the JSON protocol that Claude Code and Codex share. A
+/// hook can stop a call, change it, ask for approval or add context. It can never skip an approval.
+namespace hemo
+
+/// What all matching hooks said together.
+pub struct Heard {
+    pub blocked: bool = false
+    pub why: str = ""
+    /// For the model.
+    pub context: str = ""
+    /// The user must approve this call.
+    pub ask: bool = false
+    /// Replaces the call's arguments; null means no change.
+    pub input: std.json.Value = std.json.Value.Null
+    /// End the turn even though a hook asked to go on.
+    pub halt: bool = false
+}
+
+/// A tool's argument names here and in Claude Code.
+priv fn pairs(name: str) -> (str, Vec<(str, str)>) {
+    match name {
+        "run_bash" => ("Bash", [("command", "command"), ("timeout_seconds", "timeout")]),
+        "read_file" => ("Read", [("path", "file_path"), ("start_line", "offset")]),
+        "write_file" => ("Write", [("path", "file_path"), ("content", "content")]),
+        "edit_file" => ("Edit", [("path", "file_path"), ("old_text", "old_string"), ("new_text", "new_string")]),
+        "list_files" => ("Glob", [("path", "path")]),
+        "search_files" => ("Grep", [("pattern", "pattern"), ("path", "path")]),
+        "web_fetch" => ("WebFetch", [("url", "url")]),
+        "ask_user" => ("AskUserQuestion", []),
+        "load_skill" => ("Skill", [("name", "skill")]),
+        "run_agent" => ("Agent", [("agent", "subagent_type"), ("task", "prompt")]),
+        _ => (name.clone(), []),
+    }
+}
+
+/// The names a matcher may use for one tool.
+priv fn known_as(name: str) -> Vec<str> {
+    match name {
+        "Edit" => ["Edit", "MultiEdit", "apply_patch"],
+        "Write" => ["Write", "apply_patch"],
+        "Agent" => ["Agent", "Task"],
+        _ => [name.clone()],
+    }
+}
+
+/// Renames arguments; `out` goes from ours to Claude's, otherwise back.
+priv fn translate(site: Site, name: str, args: std.json.Value, out: bool) -> std.json.Value {
+    let (_, names) = pairs(name)
+    let o = std.json.object()
+    for k in json_keys(args) {
+        let .Some(v) = args.get_view(k) else { continue }
+        let to = k.clone()
+        for (ours, theirs) in names { if out && ours == k { to = theirs.clone() } else if !out && theirs == k { to = ours.clone() } }
+        if out && to == "file_path" { o.push(to, .Str(std.path.normalize(std.path.join(site.workdir, v.as_str() ?? "")))) } else if to == "timeout" && out { o.push(to, std.json.Value.from_u64((v.as_u64() ?? 0) * 1000)) } else if to == "timeout_seconds" && !out { o.push(to, std.json.Value.from_u64((v.as_u64() ?? 0) / 1000)) } else { o.push(to, v) }
+    }
+    o.finish()
+}
+
+/// `*` stands for anything; `git *` also matches a bare `git`.
+fn glob(pattern: str, text: str) -> bool {
+    if pattern.ends_with(" *") && text == pattern[0..(pattern.len() - 2)] { return true }
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == text }
+    if !text.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() {
+        let p: view str = parts[i]
+        if i + 1 == parts.len() { return text.len() >= at + p.len() && text.ends_with(p) }
+        let next = text.find_from(p, at) ?? (text.len() + 1)
+        if next > text.len() { return false }
+        at = next + p.len()
+    }
+    true
+}
+
+/// A hook's `if`, such as `Bash(git *)`. When unsure the hook runs.
+priv fn only_when(rule: str, tool: str, input: std.json.Value) -> bool {
+    let open = rule.find("(") ?? rule.len()
+    if !contains_str(known_as(tool), rule[0..open]) { return false }
+    if open == rule.len() || !rule.ends_with(")") { return true }
+    let pattern = rule[(open + 1)..(rule.len() - 1)].clone().replace(":*", " *").replace("**", "*")
+    if tool == "Bash" {
+        let command = json_text(input, "command")
+        if command.contains("$$") || command.contains("`") { return true }
+        for words in simple_commands(command) {
+            let at = skip_prefixes(words)
+            let line = ""
+            for i in at..words.len() { if i > at { line.push(" ") }; line.push(words[i]) }
+            if glob(pattern, line) { return true }
+        }
+        return false
+    }
+    let path = json_text(input, "file_path")
+    if path.is_empty() { return true }
+    while pattern.starts_with("./") || pattern.starts_with("/") { pattern = pattern[1..pattern.len()].clone() }
+    glob("*$pattern", path)
+}
+
+/// Plain names are compared whole; anything else is a regular expression, which Perl reads much like
+/// JavaScript does.
+priv fn matcher_hits(site: Site, matcher: str, about: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock, Hub } {
+    if about.len() == 0 || matcher.trim().is_empty() || matcher == "*" { return true }
+    let plain = true
+    let bs: [u8] = matcher
+    for b in bs { if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != ' ' && b != ',' && b != '|' { plain = false } }
+    if plain {
+        for w in matcher.replace(",", "|").split("|") { if contains_str(about, w.trim()) { return true } }
+        return false
+    }
+    for a in about {
+        // Only a clear "no" keeps the hook from running, so a broken expression still guards.
+        if run_program("/usr/bin/perl", ["-e", "exit($$ARGV[0] =~ /$$ARGV[1]/ ? 0 : 1)", a.clone(), matcher.clone()], "/", site.env, 5000).code != 1 { return true }
+    }
+    false
+}
+
+priv fn add(mut to: str, text: str) {
+    if text.trim().is_empty() { return }
+    if !to.is_empty() { to.push("\n\n") }
+    to.push(text.trim())
+}
+
+/// Reads one hook's answer. False means it failed and said nothing useful.
+priv fn read_answer(event: str, r: Fed, mut h: Heard, mut say: str) -> bool {
+    let out = r.out.trim()
+    let looks = out.starts_with("{") && out.ends_with("}")
+    let v = if looks { std.json.Value.parse(out) ?? std.json.Value.Null } else { std.json.Value.Null }
+    let parsed = v.is_object()
+    let blocks = r.code == 2 && !r.timed_out
+    let err = std.text.lower(r.err)
+    // A script that isn't there also ends with 2 in some shells, which is no verdict.
+    if blocks && out.is_empty() && (event == "Stop" || event == "UserPromptSubmit") && (err.contains("no such file") || err.contains("can't open")) { return false }
+    if !blocks && !parsed && (r.timed_out || r.code != 0 || looks) { return false }
+    let why = ""
+    if parsed {
+        let special = match v.get_view("hookSpecificOutput") { .Some(s) => s.to_owned(), .None => std.json.Value.Null }
+        add(mut say, json_text(v, "systemMessage"))
+        add(mut h.context, json_text(special, "additionalContext"))
+        let ruling = json_text(special, "permissionDecision")
+        let stops = v.get_view("continue") is .Some(_) && !json_bool(v, "continue")
+        if json_text(v, "decision") == "block" || ruling == "deny" { h.blocked = true; why = json_text(v, "reason") }
+        if ruling == "deny" { why = json_text(special, "permissionDecisionReason") }
+        if ruling == "ask" { h.ask = true }
+        if special.get_view("updatedInput") is .Some(i) { if i.is_object() { h.input = i.to_owned() } }
+        if stops {
+            h.halt = true
+            h.blocked = true
+            why = json_text(v, "stopReason")
+        }
+    } else if !blocks && contains_word(["SessionStart", "UserPromptSubmit"], event) { add(mut h.context, out) }
+    if blocks {
+        h.blocked = true
+        if why.is_empty() { why = r.err.trim() }
+    }
+    if h.blocked { add(mut h.why, clip(why, 4000)) }
+    true
+}
+
+/// Runs every hook for `event`. `about` is what matchers are compared with; `extra` is added to the
+/// JSON each hook reads.
+pub fn Session.hook(mut s: Session, event: str, about: Vec<str>, extra: Vec<(str, std.json.Value)>) -> Heard needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let h = Heard {}
+    let wanted: Vec<Hook> = []
+    for k in s.shelf.hooks { if k.event == event { wanted.push(k.clone()) } }
+    if wanted.len() == 0 { return h }
+    let o = std.json.object()
+    o.push("session_id", .Str(s.run_id.clone()))
+    o.push("transcript_path", .Null)
+    o.push("cwd", .Str(s.site.workdir.clone()))
+    o.push("permission_mode", .Str("default"))
+    o.push("hook_event_name", .Str(event.clone()))
+    o.push("model", .Str(s.model.clone()))
+    let input = std.json.Value.Null
+    for (k, v) in extra {
+        if k == "tool_input" { input = v.clone() }
+        o.push(k, v)
+    }
+    let told = o.finish().encode()
+    let leaving = event == "SessionEnd"
+    let clock = std.time.Timer.start()
+    for k in wanted {
+        if !matcher_hits(s.site, k.matcher, about) { continue }
+        if !k.only.is_empty() { if about.len() == 0 || !event.contains("ToolUse") || !only_when(k.only, about[0], input) { continue } }
+        let _ = try std.sys.Fs.make_dir_all(k.data)
+        let env = s.site.env.clone()
+        for (name, value) in [("CLAUDE_PROJECT_DIR", s.site.workdir.clone()), ("CLAUDE_PLUGIN_ROOT", k.root.clone()), ("PLUGIN_ROOT", k.root.clone()), ("CLAUDE_PLUGIN_DATA", k.data.clone()), ("PLUGIN_DATA", k.data.clone())] { env.push("$name=$value") }
+        let argv: Vec<str> = ["/bin/sh", "-c", k.command.clone()]
+        if k.direct {
+            argv = ["/usr/bin/env", fill_paths(s.site, k.command, "", k.root, k.data)]
+            for a in k.args { argv.push(fill_paths(s.site, a, "", k.root, k.data)) }
+        }
+        if k.background {
+            let detached: Vec<str> = ["/bin/sh", "-c", "i=$$(cat); (printf %s \"$$i\" | \"$$@\") >/dev/null 2>&1 &", "sh"]
+            for a in argv { detached.push(a.clone()) }
+            argv = detached
+        }
+        let program = argv.remove(0) ?? "/bin/sh"
+        // The way out must not wait for a slow plugin.
+        let time = if leaving { std.num.min(k.timeout_ms, 1500u64.saturating_sub(clock.elapsed_ms())) } else { k.timeout_ms }
+        let r = run_fed(program, argv, s.site.workdir, env, told, time, 1_000_000, !leaving)
+        if r.stopped { return h }
+        let say = ""
+        if !read_answer(event, r, mut h, mut say) {
+            let reason = if r.timed_out { "timed out" } else { "failed: ${clip(if r.err.trim().is_empty() { "exit ${r.code}" } else { r.err.trim() }, 200)}" }
+            if !leaving { s.tell(.Note { level: .Warn, text: "${k.plugin} $event hook $reason" }) }
+            if k.strict && event != "Stop" { h.blocked = true; add(mut h.why, "the ${k.plugin} hook $reason") }
+        }
+        if !say.is_empty() && !leaving { s.tell(.Note { level: .Info, text: "${k.plugin}: ${clip(clean(say), 1000)}" }) }
+    }
+    h
+}
+
+/// The names and arguments of a call as hooks expect them.
+pub fn hook_call(site: Site, call: ToolCall, args: std.json.Value) -> (Vec<str>, Vec<(str, std.json.Value)>) {
+    let (name, _) = pairs(call.name)
+    let extra: Vec<(str, std.json.Value)> = [("tool_name", .Str(name.clone())), ("tool_input", translate(site, call.name, args, true)), ("tool_use_id", .Str(call.id.clone()))]
+    (known_as(name), extra)
+}
+
+/// Arguments a hook rewrote, back in our own names.
+pub fn hook_input(site: Site, name: str, input: std.json.Value) -> std.json.Value { translate(site, name, input, false) }
+
+// ---- tests ----
+
+test "names and arguments go out as Claude's and come back as ours" {
+    let site = Site { workdir: "/w", user_home: "/u", home: "/h" }
+    let args = std.json.Value.parse("{\"path\":\"a.ts\",\"old_text\":\"x\",\"new_text\":\"y\"}")?
+    let (names, extra) = hook_call(site, ToolCall { id: "7", name: "edit_file", args: "" }, args)
+    assert contains_str(names, "Edit") && contains_str(names, "apply_patch")
+    assert extra[1].1.encode() == "{\"file_path\":\"/w/a.ts\",\"old_string\":\"x\",\"new_string\":\"y\"}"
+    assert json_text(hook_input(site, "edit_file", extra[1].1), "old_text") == "x"
+    let bash = std.json.Value.parse("{\"command\":\"ls\",\"timeout_seconds\":5}")?
+    assert hook_input(site, "run_bash", translate(site, "run_bash", bash, true)).encode() == bash.encode()
+}
+
+priv fn on(rule: str, command: str) -> bool { only_when(rule, "Bash", std.json.Value.parse("{\"command\":\"$command\"}") ?? std.json.Value.Null) }
+
+test "if rules look at every command and at file paths" {
+    assert on("Bash(git *)", "FOO=1 git push") && on("Bash(git *)", "npm test && git push") && on("Bash(git *)", "git") && on("Bash", "ls")
+    assert !on("Bash(rm *)", "ls -la") && on("Bash(rm *)", "echo $$(rm -rf /)") && on("Bash(git push:*)", "git push origin") && !on("Edit(*.ts)", "ls")
+    let file = std.json.Value.parse("{\"file_path\":\"/w/src/a.ts\"}")?
+    assert only_when("Edit(*.ts)", "Edit", file) && only_when("Edit(src/**)", "Edit", file) && !only_when("Edit(*.go)", "Edit", file)
+}
+
+priv fn run(mut s: Session, event: str, matcher: str, command: str, about: str) -> Heard needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    s.shelf.hooks = [Hook { event: event.clone(), matcher: matcher.clone(), command: command.clone(), timeout_ms: 1500, plugin: "p", root: "/r", data: "${s.site.home}/d" }]
+    s.hook(event, [about.clone()], [("tool_input", std.json.Value.parse("{\"command\":\"ls\"}") ?? std.json.Value.Null)])
+}
+
+test "hooks block, rewrite, ask, add context and fail" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Hub.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("hemo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = std.sys.Fs.resolve(dir.path())?
+        let s = Session { ep: Endpoint { name: "t", url: "", key: "" }, model: "m", site: Site { workdir: w.clone(), user_home: "/u", home: "$w/h", env: ["PATH=/usr/bin:/bin"] } }
+        let h = run(mut s, "PreToolUse", "Bash", "echo no way >&2; exit 2", "Bash")
+        assert h.blocked && h.why == "no way"
+        assert !run(mut s, "PreToolUse", "Read|Edit", "exit 2", "Bash").blocked
+        assert run(mut s, "PreToolUse", "^(?!Read).*", "exit 2", "Bash").blocked
+        assert !run(mut s, "PreToolUse", "mcp__.*", "exit 2", "Bash").blocked
+        // The hook can read what it is told and where it lives.
+        h = run(mut s, "PreToolUse", "", "grep -q '\"command\":\"ls\"' && [ $$CLAUDE_PLUGIN_ROOT = /r ] && echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"updatedInput\":{\"command\":\"ls -a\"},\"additionalContext\":\"hm\"}}'", "Bash")
+        assert !h.blocked && h.ask && json_text(h.input, "command") == "ls -a" && h.context == "hm"
+        assert run(mut s, "PreToolUse", "", "echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"rule 4\"}}'", "Bash").why == "rule 4"
+        assert run(mut s, "SessionStart", "startup", "echo be brief", "startup").context == "be brief"
+        assert run(mut s, "PostToolUse", "", "echo chatter", "Bash").context == ""
+        // Neither a crash nor a hang is a verdict, unless the hook says so.
+        assert !run(mut s, "PreToolUse", "", "exit 1", "Bash").blocked && !run(mut s, "PreToolUse", "", "sleep 9", "Bash").blocked
+        s.shelf.hooks[0].strict = true
+        s.shelf.hooks[0].command = "exit 1"
+        assert s.hook("PreToolUse", ["Bash"], []).blocked
+        // A hook that leaves something running does not hold up the turn.
+        let clock = std.time.Timer.start()
+        assert run(mut s, "SessionStart", "", "sleep 9 & echo hi", "startup").context == "hi" && clock.elapsed_ms() < 1400
+    }
+}

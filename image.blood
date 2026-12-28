@@ -1,0 +1,267 @@
+/// Pictures in the conversation: taken from the clipboard or a dropped file, and made small enough
+/// to send with every request.
+namespace hemo
+
+/// A picture ready for a request.
+pub struct Picture {
+    pub path: str
+    /// The whole picture as a `data:` URL.
+    pub url: str
+}
+
+/// A picture the user put into a message, by the name it has in the text.
+pub struct Pasted {
+    pub name: str
+    pub path: str
+}
+
+/// Models scale anything larger down themselves, after it was paid for.
+const LONGEST: u64 = 1568
+const HEAVY: u64 = 1_000_000
+/// Every request repeats the pictures, and curl takes no line over 10 MB.
+const TOGETHER: u64 = 7_000_000
+/// What a picture counts for until the server has counted it, in bytes of text.
+pub const PICTURE_BYTES: u64 = 6000
+
+/// Prints `file <path>` for each copied file, or saves the picture to the first argument. Files come
+/// first: next to a copied file the clipboard holds a picture of its icon.
+const TAKE: str = r#"
+ObjC.import('AppKit')
+function run(a) {
+  const pb = a[1] == 'general' ? $.NSPasteboard.generalPasteboard : $.NSPasteboard.pasteboardWithName(a[1])
+  const files = []
+  for (const i of pb.pasteboardItems.js || []) {
+    const u = i.stringForType('public.file-url')
+    if (!u.isNil()) files.push('file ' + $.NSURL.URLWithString(u).path.js)
+  }
+  if (files.length) return files.join('\n')
+  let d = pb.dataForType('public.png')
+  if (d.isNil()) {
+    const t = pb.dataForType('public.tiff')
+    if (t.isNil()) return ''
+    d = $.NSBitmapImageRep.imageRepWithData(t).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $())
+  }
+  return d.writeToFileAtomically(a[0], true) ? 'saved' : ''
+}
+"#
+
+fn is_picture(path: str) -> bool {
+    let p = std.text.lower(path)
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".bmp"] { if p.ends_with(end) { return true } }
+    false
+}
+
+/// Splits text the way a shell would: terminals quote or escape the path of a dropped file.
+fn dropped_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let bs: [u8] = text
+    let i: u64 = 0
+    while i < bs.len() {
+        let c: u8 = bs[i]
+        i += 1
+        if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+        } else if c == '\\' && i < bs.len() {
+            word.push_byte(bs[i])
+            i += 1
+        } else if c == '\'' || c == '"' { quote = c } else if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            if word.len() > 0 { out.push(lossy(word.view_of())); word.clear() }
+        } else { word.push_byte(c) }
+    }
+    if word.len() > 0 { out.push(lossy(word.view_of())) }
+    out
+}
+
+/// The files named in pasted text, when it is nothing but paths of pictures that exist.
+pub fn dropped_pictures(text: str, user_home: str) -> Vec<str> needs { std.sys.Fs } {
+    let whole = text.trim()
+    if whole.is_empty() || whole.len() > 8000 { return [] }
+    let out: Vec<str> = []
+    // A copied path has its spaces as they are.
+    if whole.starts_with("/") && is_picture(whole) && (std.sys.Fs.exists(whole) ?? false) { out.push(whole); return out }
+    for w in dropped_words(whole) {
+        let p = if w.starts_with("~/") { "$user_home${w[1..w.len()]}" } else { w.clone() }
+        if !p.starts_with("/") || !is_picture(p) || !(std.sys.Fs.exists(p) ?? false) { return [] }
+        out.push(p)
+    }
+    out
+}
+
+/// The pictures on a clipboard: copied files, or a picture that is then saved to `to`.
+pub fn clipboard_pictures(board: str, to: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    let c = std.sys.command("/usr/bin/osascript")
+    c.args = ["-l", "JavaScript", "-e", TAKE.clone(), to.clone(), board.clone()]
+    c.timeout_ns = 5_000_000_000
+    let .Ok(o) = (try std.sys.run_bytes(c, 100_000)) else { return [] }
+    let out: Vec<str> = []
+    for l in lossy(o.stdout).split("\n") {
+        if l.trim() == "saved" { out.push(to.clone()) } else if l.starts_with("file ") {
+            let p = l[5..l.len()].clone()
+            if is_picture(p) && (std.sys.Fs.exists(p) ?? false) { out.push(p) }
+        }
+    }
+    out
+}
+
+/// What `sips` says about `name`.
+fn sips_word(text: str, name: str) -> str {
+    for l in text.split("\n") { if l.trim().starts_with("$name: ") { return l.trim()[(name.len() + 2)..l.trim().len()].trim() } }
+    ""
+}
+
+/// Reads a picture, scaled down and as a JPEG when it is too large or of a kind models do not take.
+fn load_picture(site: Site, path: str) -> Option<Picture> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Hub } {
+    let from = std.sys.Fs.resolve(path) ?? path
+    let about = run_program("/usr/bin/sips", ["-g", "format", "-g", "pixelWidth", "-g", "pixelHeight", from.clone()], "/", site.env, 10_000)
+    let kind = sips_word(about.output, "format")
+    let long = std.num.max(std.num.parse_u64(sips_word(about.output, "pixelWidth")) ?? 0, std.num.parse_u64(sips_word(about.output, "pixelHeight")) ?? 0)
+    if long == 0 { return .None }
+    let size: u64 = match try std.sys.Fs.stat(from) { .Ok(st) => st.len, .Err(_) => 0 }
+    let made = ""
+    if long > LONGEST || size > HEAVY || !contains_word(["png", "jpeg", "gif"], kind) {
+        made = "${site.temp}/hemo-${now_ms()}.jpg"
+        let args: Vec<str> = ["-s", "format", "jpeg", "-s", "formatOptions", "85"]
+        // It would also scale a small one up.
+        if long > LONGEST { args.push("-Z"); args.push("$LONGEST") }
+        args.push(from.clone())
+        args.push("--out")
+        args.push(made.clone())
+        if !run_program("/usr/bin/sips", args, "/", site.env, 20_000).ok() { return .None }
+        kind = "jpeg"
+    }
+    let bytes = std.sys.Fs.read(if made.is_empty() { from } else { made }) ?? []
+    if !made.is_empty() { let _ = try std.sys.Fs.remove(made) }
+    if bytes.len() == 0 { return .None }
+    let url = "data:image/$kind;base64,"
+    std.enc.push_base64(mut url, bytes, bytes.len(), .Standard)
+    .Some(Picture { path: path.clone(), url })
+}
+
+/// Loads what the user attached to this message. Returns the pictures and the lines that name them.
+pub fn Session.take_pasted(mut s: Session) -> (Vec<Picture>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Hub } {
+    let out: Vec<Picture> = []
+    let text = ""
+    for p in std.mem.replace(mut s.pasted, []) {
+        text.push("\n${p.name} is the file ${p.path}")
+        match load_picture(s.site, p.path) {
+            .Some(pic) => out.push(pic.clone()),
+            .None => {
+                text.push(" (it could not be read as a picture)")
+                note(.Warn, "${p.name} could not be read as a picture, so only its path is sent")
+            }
+        }
+    }
+    (out, text)
+}
+
+pub fn has_pictures(messages: Vec<Message>) -> bool {
+    for m in messages { if m.images.len() > 0 { return true } }
+    false
+}
+
+/// The same conversation for a model that only takes text.
+pub fn without_pictures(messages: Vec<Message>) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for m in messages {
+        let content = m.content.clone()
+        if m.images.len() > 0 { content.push("\n\n[You cannot see the pictures in this message: this model takes text only. Say so if the task depends on them.]") }
+        out.push(Message { role: m.role.clone(), content, calls: m.calls.clone(), call_id: m.call_id.clone() })
+    }
+    out
+}
+
+/// Drops the oldest pictures when all of them together are too much for one request.
+pub fn thin_pictures(mut messages: Vec<Message>) {
+    let sum: u64 = 0
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let kept: Vec<Picture> = []
+        for p in messages[i].images { if sum + p.url.len() <= TOGETHER { sum += p.url.len(); kept.push(p.clone()) } }
+        if kept.len() < messages[i].images.len() {
+            messages[i].content.push("\n\n[Some pictures of this message were left out to keep the request small.]")
+            messages[i].images = kept
+        }
+    }
+}
+
+/// The newest message's pictures, for when the conversation is compacted.
+pub fn last_pictures(messages: Vec<Message>) -> Vec<Picture> {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if messages[i].images.len() > 0 { return messages[i].images.clone() }
+    }
+    []
+}
+
+/// Whether a server refused a request because of the pictures in it. Each words it differently.
+pub fn refuses_pictures(status: u64, message: str) -> bool {
+    if status == 0 || status == 401 || status == 429 { return false }
+    let m = std.text.lower(message)
+    for t in ["image", "vision", "multimodal", "multi-modal", "mmproj", "must be a string", "expected string", "expected a string"] { if m.contains(t) { return true } }
+    false
+}
+
+// ---- tests ----
+
+test "dropped files are told from ordinary text" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/u/My Pics")?
+        for p in ["/u/My Pics/a 1.png", "/u/b.JPG", "/u/notes.txt"] { std.sys.write_text(p, "x")? }
+        assert dropped_pictures("/u/My\\ Pics/a\\ 1.png ", "/u") == ["/u/My Pics/a 1.png"]
+        assert dropped_pictures("'/u/My Pics/a 1.png' ~/b.JPG", "/u") == ["/u/My Pics/a 1.png", "/u/b.JPG"]
+        assert dropped_pictures("/u/My Pics/a 1.png", "/u").len() == 1
+        for t in ["", "/u/notes.txt", "look at /u/b.JPG", "/u/gone.png", "b.JPG"] { assert dropped_pictures(t, "/u").len() == 0 }
+    }
+}
+
+test "old pictures go first when there are too many" {
+    let big = "x".repeat(3_000_000)
+    let ms: Vec<Message> = []
+    for i in 0..3u64 { ms.push(Message { role: "user", content: "m$i", images: [Picture { path: "/p$i", url: big.clone() }] }) }
+    thin_pictures(mut ms)
+    assert ms[0].images.len() == 0 && ms[0].content.contains("left out") && ms[1].images.len() == 1 && ms[2].images.len() == 1
+    assert last_pictures(ms)[0].path == "/p2" && has_pictures(ms)
+    let plain = without_pictures(ms)
+    assert !has_pictures(plain) && plain[2].content.contains("cannot see")
+}
+
+test "refusals of pictures are recognized" {
+    for m in ["image input is not supported - hint: if this is unexpected, you may need to provide the mmproj", "No endpoints found that support image input", "unknown variant `image_url`, expected `text`", "messages[1].content must be a string"] { assert refuses_pictures(400, m) }
+    assert !refuses_pictures(400, "bad tool schema") && !refuses_pictures(429, "image quota") && !refuses_pictures(0, "image")
+}
+
+/// A 2 by 2 picture.
+const DOT: str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR42mNgQAcAABIAAeRVjecAAAAASUVORK5CYII="
+
+test "a picture on a clipboard is saved and made ready to send" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Hub.Silent } {
+        let dir = std.r#test.TempDir.with_prefix("hemo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.write("$root/dot.png", std.enc.base64_decode_vec(DOT, .Standard)?)?
+        // A clipboard of its own: the user's is left alone.
+        let board = "hemo-test-${leaf_name(root)}"
+        let put = "ObjC.import('AppKit'); function run(a) { const pb = $$.NSPasteboard.pasteboardWithName(a[0]); pb.clearContents; pb.setDataForType($$.NSData.dataWithContentsOfFile(a[1]), 'public.png'); if (a[2]) pb.setStringForType($$.NSURL.fileURLWithPath(a[2]).absoluteString, 'public.file-url'); return 'ok' }"
+        assert run_program("/usr/bin/osascript", ["-l", "JavaScript", "-e", put.clone(), board.clone(), "$root/dot.png"], "/", [], 10_000).ok()
+        assert clipboard_pictures(board, "$root/out.png") == ["$root/out.png"]
+        let site = Site { workdir: "/", user_home: "/", home: "/h", temp: root.clone() }
+        let .Some(p) = load_picture(site, "$root/out.png") else { assert false; return }
+        assert p.url.starts_with("data:image/png;base64,iVBOR")
+        // Next to a copied file, the picture is only its icon.
+        assert run_program("/usr/bin/osascript", ["-l", "JavaScript", "-e", put.clone(), board.clone(), "$root/dot.png", "$root/dot.png"], "/", [], 10_000).ok()
+        assert clipboard_pictures(board, "$root/no.png") == ["$root/dot.png"] && !std.sys.Fs.exists("$root/no.png")?
+        assert clipboard_pictures("$board-empty", "$root/no.png").len() == 0
+        let u = Ui.new(false)
+        take_clipboard(mut u, board)
+        assert u.input.text() == "[Image #1] " && u.pictures == ["$root/dot.png"]
+        take_clipboard(mut u, "$board-empty")
+        assert u.pictures.len() == 1 && u.flash.contains("no picture")
+        std.sys.write_text("$root/fake.png", "not a picture")?
+        assert load_picture(site, "$root/fake.png") is .None
+    }
+}

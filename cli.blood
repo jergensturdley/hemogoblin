@@ -12,6 +12,8 @@ pub struct Options {
     url: str,
     @cli.Command(short: "d", help: "Project folder", default: ".")
     dir: str,
+    @cli.Command(help: "Work in a new empty folder instead of a project; also when started in the home folder")
+    scratch: bool,
     @cli.Command(help: "Plain output, no interface: for scripts and pipes")
     print: bool,
     @cli.Command(help: "Run the task through the team pipeline")
@@ -87,6 +89,15 @@ pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.
     // Conversations are kept here, so only this user may look.
     let _ = try std.sys.Fs.create_dir_mode(home, 0o700)
     let workdir = std.sys.Fs.resolve(o.dir) catch { std.sys.IoError { .. } => fail BadOption { message: "no such folder: ${o.dir}" } }
+    // The whole home folder is no project; `--dir ~` still opens it.
+    let nowhere = o.dir == "." && (workdir == "/" || workdir == (std.sys.Fs.resolve(user_home) ?? user_home))
+    let scratch = !o.doctor && (o.scratch || nowhere)
+    if scratch {
+        let .Some(made) = new_scratch(home) else { fail BadOption { message: "could not make a scratch folder in $home/scratch" } }
+        workdir = made
+    }
+    let temp = env_or("TMPDIR")
+    while temp.len() > 1 && temp.ends_with("/") { temp = temp[0..(temp.len() - 1)].clone() }
     let saved = load_settings(home)
     let vault = match load_vault(home) { .Ok(v) => v.clone(), .Err(why) => fail BadOption { message: why.clone() } }
     let site = Site {
@@ -94,6 +105,8 @@ pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.
         user_home: user_home.clone(),
         home: home.clone(),
         env: scrub_env(std.sys.inherited_env()),
+        temp: if temp.is_empty() { "/tmp" } else { temp },
+        scratch,
         codegraph: std.sys.Fs.exists("$workdir/.codegraph") ?? false,
     }
     let s = Session {

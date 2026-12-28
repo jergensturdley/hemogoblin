@@ -192,10 +192,29 @@ fn use_model(mut s: Session, provider: str, name: str, save: bool) needs { Hub, 
     note(if ok { .Good } else { .Bad }, if ok { "using $name · ${s.ep.name}$size, now the default" } else { "could not save the default" })
 }
 
+/// Goes on in another folder.
+fn Session.move_to(mut s: Session, real: str) needs { Mcp, Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    leave_scratch(s.site)
+    s.site.workdir = real.clone()
+    s.site.scratch = is_scratch(s.site.home, real)
+    s.site.codegraph = std.sys.Fs.exists("$real/.codegraph") ?? false
+    // Recorded changes belong to the old folder.
+    for t in mut s.turns { t.changes = [] }
+    s.allowed = []
+    s.disconnect()
+    s.restock()
+    tell_extras(s)
+    s.notice = "The project folder is now $real."
+    tell_status(s)
+    if s.site.scratch { scratch_note(s) } else { note(.Good, "working in $real") }
+}
+
+fn scratch_note(s: Session) needs { Hub } { note(.Info, "no project: working in a scratch folder, ${s.site.workdir} · /dir <path> opens a project") }
+
 /// Does one job; false ends the worker.
 fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -> bool needs { Mcp, Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match j {
-        .Turn { task, team } => { s.turn(task, team); tell_status(s) }
+        .Turn { task, team, pasted } => { s.pasted = pasted.clone(); s.turn(task, team); tell_status(s) }
         .Refresh => { let _ = watch.send(s.watched()) }
         .Model { provider, name, save } => use_model(mut s, provider, name, save),
         .Providers(forget) => Hub.emit(.Providers { rows: s.provider_rows(), forget }),
@@ -213,23 +232,15 @@ fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -
             if !run_program("/usr/bin/open", [url.clone()], s.site.workdir, s.site.env, 5000).ok() { note(.Info, url) }
         }
         .Dir(path) => {
-            let want = if path.starts_with("~/") { "${s.site.user_home}${path[1..path.len()]}" } else if path.starts_with("/") { path.clone() } else { std.path.join(s.site.workdir, path) }
+            let want = if path == "~" { s.site.user_home.clone() } else if path.starts_with("~/") { "${s.site.user_home}${path[1..path.len()]}" } else if path.starts_with("/") { path.clone() } else { std.path.join(s.site.workdir, path) }
             let real = std.sys.Fs.resolve(want) ?? ""
             let is_dir = !real.is_empty() && (try std.sys.Fs.list(real)) is .Ok(_)
-            if !is_dir { note(.Bad, "no such folder: $path") } else {
-                s.site.workdir = real.clone()
-                s.site.codegraph = std.sys.Fs.exists("$real/.codegraph") ?? false
-                // Recorded changes belong to the old folder.
-                for t in mut s.turns { t.changes = [] }
-                s.allowed = []
-                s.disconnect()
-                s.restock()
-                tell_extras(s)
-                s.notice = "The project folder is now $real."
-                tell_status(s)
-                note(.Good, "working in $real")
-            }
+            if is_dir { s.move_to(real) } else { note(.Bad, "no such folder: $path") }
         }
+        .Scratch => match new_scratch(s.site.home) {
+            .Some(dir) => s.move_to(dir),
+            .None => note(.Bad, "could not make a scratch folder in ${s.site.home}/scratch"),
+        },
         .Rewind(turn) => {
             let r = rewind(s.site.workdir, mut s.turns, turn)
             s.notice = "The user rewound files to before turn ${turn + 1}; read files again before editing."
@@ -284,7 +295,7 @@ fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -
             s.trace = []
             s.logged = 0
         }
-        .Quit => { s.farewell("prompt_input_exit"); return false }
+        .Quit => { s.farewell("prompt_input_exit"); leave_scratch(s.site); return false }
     }
     true
 }
@@ -293,6 +304,7 @@ fn worker(move s: Session, jobs: std.sync.Channel<Job>, watch: std.sync.Channel<
     tell_status(s)
     tell_extras(s)
     tell_waiting(s)
+    if s.site.scratch { scratch_note(s) }
     let _ = watch.send(s.watched())
     s.learn_window()
     tell_status(s)
@@ -323,7 +335,17 @@ fn on_message(mut u: Ui, move m: Msg) {
     }
 }
 
-fn on_input(mut u: Ui, ev: terminal.Event, bytes: [u8]) {
+/// Attaches what is on the clipboard.
+fn take_clipboard(mut u: Ui, board: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    u.grab = false
+    if std.sys.Env.var("SSH_CONNECTION") is .Some(_) { u.flash_text("over ssh the clipboard is on your own machine: copy the picture here and give its path"); return }
+    let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let found = clipboard_pictures(board, "${temp}/hemo-paste-${now_ms()}.png".replace("//", "/"))
+    if found.len() == 0 { u.flash_text("no picture on the clipboard"); return }
+    for p in found { u.attach(p) }
+}
+
+fn on_input(mut u: Ui, ev: terminal.Event, bytes: [u8]) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     match ev {
         .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { u.key(code, mods) },
         .Mouse { kind, button, col, row, .. } => if kind == terminal.MOUSE_SCROLL_UP { u.wheel(true) } else if kind == terminal.MOUSE_SCROLL_DOWN { u.wheel(false) } else { u.mouse(kind, button, col.to_u64(), row.to_u64()) },
@@ -331,10 +353,15 @@ fn on_input(mut u: Ui, ev: terminal.Event, bytes: [u8]) {
             let from = span.off.to_u64()
             let text = lossy(bytes[from..(from + span.len.to_u64())])
             // Trailing newlines come along with copied keys; anything else odd is caught on Enter.
-            if u.modal is .Prompt { .. } { if !u.busy { u.field.push(text.trim()) } } else if u.modal is .Picker { .. } { u.filter.push(clean(text).replace("\n", " ")) } else if u.modal is .None | .Ask { .. } { let _ = u.input.paste(clean(text)) }
+            if u.modal is .Prompt { .. } { if !u.busy { u.field.push(text.trim()) } } else if u.modal is .Picker { .. } { u.filter.push(clean(text).replace("\n", " ")) } else if u.modal is .None {
+                // Terminals that find no text on the clipboard send an empty paste.
+                let files = dropped_pictures(text, std.sys.Env.var("HOME") ?? "/")
+                if text.is_empty() { u.grab = true } else if files.len() > 0 { for f in files { u.attach(f) } } else { let _ = u.input.paste(clean(text)) }
+            } else if u.modal is .Ask { .. } { let _ = u.input.paste(clean(text)) }
         }
         _ => {}
     }
+    if u.grab { take_clipboard(mut u, "general") }
 }
 
 pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.Tasks } fails { BadOption } {

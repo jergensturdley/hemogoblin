@@ -82,6 +82,12 @@ pub struct Session {
     pub breaker_fails: u64 = 0
     pub breaker_until: u64 = 0
     pub ran: u64 = 0
+    /// Pictures that came with the message about to be sent.
+    pub pasted: Vec<Pasted> = []
+    /// The same, loaded, while its turn runs.
+    pub shown: Vec<Picture> = []
+    /// The server and model that refused pictures.
+    pub blind: str = ""
     /// Something the model should hear with the next task.
     pub notice: str = ""
 }
@@ -106,6 +112,7 @@ fn Session.flush_log(mut s: Session) needs { std.sys.Fs } {
 pub fn system_prompt(s: Session) -> str {
     let p = SYSTEM.clone()
     p.push("\n\nProject folder: ${s.site.workdir}")
+    if s.site.scratch { p.push("\nThis is a scratch folder, not a project. The user may only want to talk, or may want something made from nothing; put files you make here.") }
     let skills = skill_list(s.shelf.skills, std.num.clamp(s.budget() * 2 / 25, 2000, 16_000))
     if !skills.is_empty() { p.push("\n\n## Skills\nCall load_skill when a description fits the task.$skills") }
     if s.shelf.plugins.len() > 0 { p.push("\n\n$OTHER_NAMES") }
@@ -145,6 +152,12 @@ fn pause(ms: u64) needs { std.sys.Clock, Hub } fails { Stopped } {
     }
 }
 
+/// The request, without pictures for a model that refused them.
+fn Session.body_for(s: Session, messages: Vec<Message>, tools: str) -> str {
+    if s.blind == "${s.ep.url} ${s.model}" { return request_body(s.model, without_pictures(messages), tools, s.plain_stream) }
+    request_body(s.model, messages, tools, s.plain_stream)
+}
+
 fn Session.complete(mut s: Session, messages: Vec<Message>, tools: str, hush: bool) -> Reply needs { Llm, Hub, std.sys.Clock, std.sys.Fs } fails { LlmError, Stopped } {
     let now = now_ms()
     if now < s.breaker_until {
@@ -152,7 +165,7 @@ fn Session.complete(mut s: Session, messages: Vec<Message>, tools: str, hush: bo
     }
     let attempt: u64 = 0
     let tries = if messages.len() > 2 { RETRIES_UNDER_WAY } else { RETRIES }
-    let body = request_body(s.model, messages, tools, s.plain_stream)
+    let body = s.body_for(messages, tools)
     loop {
         let r = try { Llm.complete(s.ep, body, hush)? } catch {
             Stopped {} => fail Stopped {},
@@ -160,7 +173,14 @@ fn Session.complete(mut s: Session, messages: Vec<Message>, tools: str, hush: bo
                 let e = LlmError { class, status, message }
                 if e.class == .Agent && !s.plain_stream && e.message.contains("stream_options") {
                     s.plain_stream = true
-                    body = request_body(s.model, messages, tools, true)
+                    body = s.body_for(messages, tools)
+                    continue
+                }
+                let which = "${s.ep.url} ${s.model}"
+                if s.blind != which && has_pictures(messages) && refuses_pictures(e.status, e.message) {
+                    s.blind = which
+                    s.tell(.Note { level: .Warn, text: "${s.model} did not take the picture, so it only gets the file's path · ${clip(clean(e.message), 160)}" })
+                    body = s.body_for(messages, tools)
                     continue
                 }
                 if class != .Recoverable || attempt >= tries {
@@ -337,8 +357,9 @@ fn continuation(s: Session, task: str, messages: Vec<Message>, d: Digest) -> str
 fn Session.compact(mut s: Session, mut messages: Vec<Message>, task: str, d: Digest) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let _ = s.hook("PreCompact", ["auto"], [("trigger", .Str("auto")), ("custom_instructions", .Str(""))])
     let packet = continuation(s, task, messages, d)
+    let images = last_pictures(messages)
     messages.truncate(1)
-    messages.push(Message { role: "user", content: packet })
+    messages.push(Message { role: "user", content: packet, images })
 }
 
 fn is_cut(r: Reply) -> bool { r.finish == "length" || r.finish == "max_tokens" }
@@ -613,13 +634,17 @@ pub fn Session.turn(mut s: Session, task: str, team: bool) needs { Mcp, Llm, Hub
     }
     let heard = s.hook("UserPromptSubmit", [], [("prompt", .Str(task.clone()))])
     let asked = match s.recipe(task) { .Some(text) => s.run_marks(text, mut d), .None => task.clone() }
+    let (images, named) = s.take_pasted()
+    asked.push(named)
+    s.shown = images
     if !s.notice.is_empty() { asked = "[${std.mem.replace(mut s.notice, "")}]\n\n$asked" }
     if !heard.context.is_empty() { asked.push("\n\nFrom the user's plugins:\n${clip(heard.context, 16_000)}") }
     if s.messages.len() == 0 { s.messages.push(Message { role: "system", content: "" }) }
     s.messages[0].content = system_prompt(s)
     // Taken out while the turn runs, so the session and its conversation can change separately.
     let messages = std.mem.replace(mut s.messages, [])
-    if !heard.blocked { messages.push(Message { role: "user", content: asked.clone() }) }
+    if !heard.blocked { messages.push(Message { role: "user", content: asked.clone(), images: s.shown.clone() }) }
+    thin_pictures(mut messages)
     d.status = try {
         if heard.blocked {
             s.tell(.Note { level: .Bad, text: "a plugin's hook stopped this message: ${clip(clean(heard.why), 1000)}" })
@@ -652,6 +677,7 @@ pub fn Session.turn(mut s: Session, task: str, team: bool) needs { Mcp, Llm, Hub
         }
     }
     s.messages = move messages
+    s.shown = []
     d.ms = now_ms() - started
     let trace: Vec<Stamped> = []
     for i in first..s.trace.len() { trace.push(s.trace[i].clone()) }
@@ -675,6 +701,7 @@ priv layer Llm.Script: Llm {
         if body.contains("BOOM") { fail LlmError { class: .Environment, status: 401, message: "bad key" } }
         let rounds = body.split("\"role\":\"tool\"").len() - 1
         let usage = Usage { prompt: 10, completion: 5 }
+        if body.contains("BLIND") && body.contains("image_url") { fail LlmError { class: .Recoverable, status: 500, message: "image input is not supported" } }
         if body.contains("was compacted") { return Reply { text: "resumed", usage, finish: "stop" } }
         if body.contains("DENY") && rounds == 0 {
             return Reply { calls: [ToolCall { id: "1", name: "run_bash", args: "{\"command\":\"rm -rf src\"}" }], usage }
@@ -726,6 +753,23 @@ test "a server that refuses the usage option is asked again without it" {
         let s = test_session()
         s.turn("PLAIN", false)
         assert s.turns[0].status == "done" && s.plain_stream
+    }
+}
+
+test "a model that refuses pictures still gets the message" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, Llm.Script, Hub.Silent, Mcp.Off } {
+        let s = test_session()
+        let dot = Picture { path: "/p.png", url: "data:image/png;base64,AA==" }
+        let ms: Vec<Message> = [Message { role: "system", content: "" }, Message { role: "user", content: "BLIND look", images: [dot.clone()] }]
+        let r: Option<Reply> = try s.complete(ms, "", false)
+        assert r is .Some(x) && x.text == "all done"
+        // Remembered for this model only.
+        assert s.blind.ends_with(" m") && !s.body_for(ms, "").contains("image_url")
+        s.model = "other"
+        assert s.body_for(ms, "").contains("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}}]")
+        // Compacting keeps what the task is about.
+        s.compact(mut ms, "BLIND look", Digest { goal: "" })
+        assert ms.len() == 2 && ms[1].images.len() == 1
     }
 }
 

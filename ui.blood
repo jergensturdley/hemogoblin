@@ -66,6 +66,10 @@ pub struct Ui {
     /// Text the host should put on the clipboard.
     pub copied: str = ""
     pub flash: str = ""
+    /// Every picture attached so far; `[Image #1]` in a message is the first.
+    pub pictures: Vec<str> = []
+    /// The host should look for a picture on the clipboard.
+    pub grab: bool = false
     pub flash_until: u64 = 0
     pub modal: Modal = .None
     /// When the modal opened: keys typed before it could be read are ignored.
@@ -149,6 +153,7 @@ pub fn commands() -> Vec<Command> {
         Command { name: "/usage", args: "", about: "tokens per turn and role" },
         Command { name: "/last", args: "[n]", about: "show a tool's full output" },
         Command { name: "/dir", args: "<path>", about: "change the project folder" },
+        Command { name: "/scratch", args: "", about: "work in a new empty folder, without a project" },
         Command { name: "/permissions", args: "", about: "skip permission prompts, or ask again" },
         Command { name: "/skills", args: "", about: "installed skills" },
         Command { name: "/plugins", args: "", about: "plugins from Claude Code, Codex and Pi" },
@@ -420,7 +425,7 @@ pub fn Ui.rate(mut u: Ui) -> u64 {
 pub fn Ui.palette(u: Ui) -> Vec<u64> {
     let text = u.input.text()
     let out: Vec<u64> = []
-    if !text.starts_with("/") || text.contains(" ") || text.contains("\n") || !(u.modal is .None) { return out }
+    if !text.starts_with("/") || text.contains(" ") || text.contains("\n") || !(u.modal is .None) || is_path(text) { return out }
     let all = commands()
     for i in 0..all.len() { if all[i].name.starts_with(text) { out.push(i) } }
     // `/tdd` finds `/superpowers:tdd`, too.
@@ -443,40 +448,80 @@ pub fn Ui.submit(mut u: Ui, raw: str) {
     u.history.push(text.clone())
     u.recall = u.history.len()
     u.scroll = 0
-    if text.starts_with("/") {
+    // A space in front makes a message of anything.
+    if text.starts_with("/") && !raw.starts_with(" ") && !is_path(first_word(text)) {
         u.command(text)
         return
     }
     u.start(text, false)
 }
 
+fn first_word(text: str) -> str {
+    let end = text.len()
+    for c in [" ", "\n", "\t"] { end = std.num.min(end, text.find(c) ?? end) }
+    text[0..end].clone()
+}
+
+/// Whether a word that starts with a slash is a file's path and not a command.
+fn is_path(word: str) -> bool {
+    let rest = word[1..word.len()].clone()
+    rest.contains("/") || rest.contains(".")
+}
+
+/// Puts back what could not be done, so that it can be changed and sent again.
+fn Ui.give_back(mut u: Ui, text: str) { if u.input.is_empty() { u.input.set_text(text.clone()) } }
+
+pub fn Ui.flash_text(mut u: Ui, text: str) {
+    u.flash = text.clone()
+    u.flash_until = u.now + 3000
+}
+
+/// Adds a picture to the message being written.
+pub fn Ui.attach(mut u: Ui, path: str) {
+    u.pictures.push(path.clone())
+    let _ = u.input.insert("[Image #${u.pictures.len()}] ")
+    u.flash_text("attached ${leaf_name(path)}")
+}
+
+/// The pictures a message still names.
+fn Ui.pasted_in(u: Ui, text: str) -> Vec<Pasted> {
+    let out: Vec<Pasted> = []
+    for i in 0..u.pictures.len() {
+        let name = "[Image #${i + 1}]"
+        if text.contains(name) { out.push(Pasted { name, path: u.pictures[i].clone() }) }
+    }
+    out
+}
+
 fn Ui.start(mut u: Ui, task: str, team: bool) {
     if u.running {
         if team { u.note(.Warn, "wait for this turn to finish, then run /team") } else {
-            u.queued = task.clone()
+            // The space keeps a message that starts with a slash a message.
+            u.queued = if task.starts_with("/") { " $task" } else { task.clone() }
             u.note(.Info, "queued: $task")
         }
         return
     }
     if u.model.is_empty() {
-        u.queued = task.clone()
+        u.queued = if task.starts_with("/") { " $task" } else { task.clone() }
         u.queued_team = team
         u.note(.Info, "this will run once you choose a model")
         if u.settled { u.open_models("") }
         return
     }
     u.running = true
-    u.jobs.push(.Turn { task: task.clone(), team })
+    u.jobs.push(.Turn { task: task.clone(), team, pasted: u.pasted_in(task) })
 }
 
 fn Ui.command(mut u: Ui, text: str) {
-    let cut = text.find(" ") ?? text.len()
-    let name = text[0..cut].clone()
+    let name = first_word(text)
+    let cut = name.len()
     let rest = text[cut..text.len()].trim()
     // The worker does one thing at a time, so what it must do waits for the turn.
-    let busy = contains_word(["/models", "/login", "/logout", "/default-model", "/dir", "/rewind", "/replay", "/new", "/skills", "/plugins"], name)
+    let busy = contains_word(["/models", "/login", "/logout", "/default-model", "/dir", "/scratch", "/rewind", "/replay", "/new", "/skills", "/plugins"], name)
     if u.running && busy {
         u.note(.Warn, "$name works between turns · Esc stops this one")
+        u.give_back(text)
         return
     }
     match name {
@@ -501,6 +546,7 @@ fn Ui.command(mut u: Ui, text: str) {
         "/usage" => u.usage_table(),
         "/last" => u.last(std.num.parse_u64(rest) ?? 1),
         "/dir" => if rest.is_empty() { u.note(.Info, u.workdir.clone()) } else { u.jobs.push(.Dir(rest)) },
+        "/scratch" => u.jobs.push(.Scratch),
         "/skills" => u.jobs.push(.Skills),
         "/plugins" => u.jobs.push(.Plugins),
         "/quiet" => {
@@ -521,7 +567,8 @@ fn Ui.command(mut u: Ui, text: str) {
             // The worker turns these into the prompt they stand for.
             let bare = name[1..name.len()].clone().replace("skill:", "")
             for c in u.extras { if c.name == "/$bare" || c.name.ends_with(":$bare") { u.start(text, false); return } }
-            u.note(.Warn, "no command $name · /help lists them")
+            u.note(.Warn, "no command $name · /help lists them · a space in front sends it as a message")
+            u.give_back(text)
         }
     }
 }
@@ -616,6 +663,8 @@ pub fn Ui.key(mut u: Ui, code: u32, mods: u8) {
         return
     }
     if ctrl && code == 'o' { u.toggle_last(); return }
+    // Some terminals pass Cmd-V on when the clipboard holds no text.
+    if (ctrl || (mods & terminal.MOD_SUPER) != 0) && code == 'v' { u.grab = true; return }
     if ctrl && code == 'b' { u.sidebar = !u.sidebar; return }
     if ctrl && code == 'p' { u.input.set_text("/"); u.palette_sel = 0; return }
     let menu = u.palette()

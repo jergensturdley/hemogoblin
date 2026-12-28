@@ -23,6 +23,7 @@ fn run_plain(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process,
             }
         }
         s.farewell("other")
+        leave_scratch(s.site)
         if s.turns[0].status == "done" { 0 } else { 1 }
     }
 }

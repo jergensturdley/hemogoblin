@@ -68,6 +68,7 @@ The limit comes from the provider: its model list, or for Ollama, LM Studio and 
 - **Counting:** the provider's own count for what it has seen, plus an estimate on the high side (3 bytes a token) for what is new.
 - **Large results:** a tool result keeps its start and end when it's too long: about a quarter of the budget for one, and half for all of them together.
 - **Compaction:** the old conversation is replaced by facts the program recorded itself (the task, files changed, commands run, git status) and the latest messages. No model writes the summary.
+- **Pictures:** each counts as about 2,000 tokens until the provider has counted it. Compaction keeps those of the latest message that had any.
 
 A long conversation is sent whole at each step, so a very large window costs more.
 
@@ -93,6 +94,7 @@ Each turn is written to `~/.hemogoblin/runs` as it happens, which is what `/repl
 | `llm.blood`, `window.blood` | requests and streaming through curl; how much a model holds |
 | `auth.blood`, `signin.blood` | providers and saved keys; the sign-in screens and model list |
 | `agent.blood`, `team.blood` | the loop, and the team pipeline |
+| `image.blood` | pictures from the clipboard and dropped files |
 | `tools.blood`, `proc.blood`, `risk.blood` | tools, running commands, risk rules |
 | `store.blood`, `redact.blood`, `diff.blood` | logs, reports, rewind; secret masking; diffs |
 | `plugins.blood`, `hooks.blood`, `mcp.blood` | finding plugins, skills and commands; running hooks; MCP servers |

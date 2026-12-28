@@ -35,4 +35,5 @@ Commands the model writes run as you. What stands between them and your machine 
 
 - Saved API keys are in `~/.hemogoblin/auth.json`, unencrypted but readable only by you (mode 0600). The model's file tools cannot open it, and keys are removed from the shell's environment. A command that names the file asks first, but one that reaches it another way could read it.
 - Requests go through the system `curl`, because Blood's own TLS is unaudited. Keys are passed on curl's stdin, never in its arguments. Plain `http` is allowed for a key only on your local network (private addresses, `.local`, `.lan` and bare host names); anything public needs `https`.
+- A picture you attach goes to your model's provider. One taken from the clipboard is first saved in your temp folder, which macOS clears by itself. Replay logs hold only its tag, not the picture.
 - Replay logs and reports live in `~/.hemogoblin` (mode 0700, or `HEMO_HOME`) with recognizable secrets masked. Masking is pattern-based, so treat the logs as private.

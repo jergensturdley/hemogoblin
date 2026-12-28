@@ -42,7 +42,16 @@ priv fn push_message(mut out: str, m: Message) {
     out.push("{\"role\":")
     push_json(mut out, m.role)
     out.push(",\"content\":")
-    push_json(mut out, m.content)
+    if m.images.len() == 0 { push_json(mut out, m.content) } else {
+        out.push("[{\"type\":\"text\",\"text\":")
+        push_json(mut out, m.content)
+        for p in m.images {
+            out.push("},{\"type\":\"image_url\",\"image_url\":{\"url\":")
+            push_json(mut out, p.url)
+            out.push("}")
+        }
+        out.push("}]")
+    }
     if !m.call_id.is_empty() {
         out.push(",\"tool_call_id\":")
         push_json(mut out, m.call_id)

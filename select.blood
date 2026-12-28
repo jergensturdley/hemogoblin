@@ -207,8 +207,7 @@ pub fn copy_out(mut u: Ui) needs { std.sys.Process, std.sys.Env, std.sys.Stdio }
     let remote = std.sys.Env.var("SSH_CONNECTION") is .Some(_)
     let done = if remote { ask_terminal(text) } else { pbcopy(text, "general") }
     let n = text.char_count()
-    u.flash = if !done { "could not reach the clipboard" } else if n == 1 { "copied 1 character" } else { "copied $n characters" }
-    u.flash_until = u.now + 2500
+    u.flash_text(if !done { "could not reach the clipboard" } else if n == 1 { "copied 1 character" } else { "copied $n characters" })
 }
 
 fn ask_terminal(text: str) -> bool needs { std.sys.Env, std.sys.Stdio } {

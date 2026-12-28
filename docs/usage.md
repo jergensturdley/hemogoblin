@@ -25,9 +25,27 @@ Read, write, edit, shell, list, search, web fetch, a question to you, skills, ag
 
 Calls that look risky ask you first, and so do web fetches and MCP tools. [Safety](safety.md#approvals) has the rules.
 
+## Pictures
+
+Press `Ctrl-V` to attach the picture on the clipboard: a screenshot, a copied image, or image files copied in Finder. `Cmd-V` works too where the terminal passes it on; many only paste text. You can also drop image files on the window.
+
+Each one shows up in the prompt as `[Image #1]`. Delete the tag and the picture isn't sent; write the tag in a later message and it's sent again.
+
+- PNG, JPEG, GIF, WebP, HEIC, TIFF and BMP work. Anything over 1568 pixels or 1 MB is scaled down or sent as a JPEG; your file isn't touched.
+- The model is told where the file is, so it can also copy or convert it.
+- The model must be able to see images. If the server refuses them, a note says so and the model only gets the path.
+- Pictures stay in the conversation and are sent again at every step. The oldest are left out when they add up to more than about 5 MB.
+- Over ssh the clipboard is on your own machine, so copy the file over and give its path.
+
+## Without a project
+
+`hemo --scratch`, or `/scratch` while it runs, works in a new empty folder: `~/.hemogoblin/scratch/scratch-1`, then `scratch-2` and so on. The same happens when you start it in your home folder or in `/`, which are too wide to be a project.
+
+A scratch folder stays if anything is in it and is removed if it's empty. `/dir <path>` moves on to a project, back to an older scratch folder, or to your home folder with `/dir ~`. It's a place to work, not a wall: commands can still reach [everything your account can](safety.md#what-commands-can-reach).
+
 ## Commands
 
-Type `/` to see and filter them.
+Type `/` to see and filter them. A message can start with a path: `/etc/hosts` is not taken for a command. A space in front sends anything as a message, such as ` /tmp is full`.
 
 | Command | What it does |
 |---|---|
@@ -38,6 +56,7 @@ Type `/` to see and filter them.
 | `/last [n]` | a tool's full output |
 | `/default-model [model]` | save the model for future runs |
 | `/dir <path>` | change the project folder |
+| `/scratch` | work in a new empty folder, [without a project](#without-a-project) |
 | `/permissions` | skip questions, or ask again |
 | `/skills`, `/plugins` | what is installed, and [what plugins may run](plugins.md) |
 | `/effects`, `/sidebar`, `/quiet` | how much moves; the side panel; the model's reasoning |
@@ -53,6 +72,7 @@ Type `/` to see and filter them.
 | `Esc` | stop the turn, or jump to the newest line |
 | `Ctrl-C` | stop, then clear the line, then leave |
 | `Ctrl-O` or a click | open or close a tool's output, or a long receipt |
+| `Ctrl-V` | attach the [picture](#pictures) on the clipboard |
 | `Ctrl-P`, `Ctrl-B` | commands; side panel |
 | `Shift-Tab` | skip permission questions, or ask again |
 | `PgUp`, `PgDn`, wheel | scroll |
@@ -73,6 +93,7 @@ Each turn ends with what it did, counted from tool results. More than three file
 | `--poll` | seconds between checks of local models; hosted ones are checked 15 times less often |
 | `-m, --model` | model name |
 | `-d, --dir` | project folder |
+| `--scratch` | work in a new empty folder [instead of a project](#without-a-project) |
 | `--print` | plain output without the interface, for scripts; calls that would ask are refused |
 | `--doctor` | check the setup and exit |
 | `--team` | run the task through the team pipeline |

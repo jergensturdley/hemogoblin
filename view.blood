@@ -602,7 +602,7 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
             v.text(if link.is_empty() { "Enter continues · Esc cancels" } else { fit("Enter continues · Esc cancels · Ctrl-O gets a key at ${url_place(link)}", inner) }, tui.TextOptions { foreground: ink(FAINT) })
         },
         .Help => dialog(mut v, w, "Hemogoblin $VERSION", BLOOD) { mut v =>
-            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last receipt or tool output (or click it)"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("Shift-Tab", "skip permissions, or ask again"), ("PgUp PgDn, wheel", "scroll"), ("drag", "select text; letting go copies it"), ("↑ ↓", "earlier messages")] {
+            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last receipt or tool output (or click it)"), ("Ctrl-V", "attach the picture on the clipboard; dropped files work too"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("Shift-Tab", "skip permissions, or ask again"), ("PgUp PgDn, wheel", "scroll"), ("drag", "select text; letting go copies it"), ("↑ ↓", "earlier messages")] {
                 v.rich(row_of(inner, PANEL)) { mut v =>
                     v.span("${k.0}${" ".repeat(18u64.saturating_sub(text_width(k.0)))}", strong(BLOOD, PANEL))
                     v.span(fit(k.1, inner.saturating_sub(18)), style(BONE, PANEL))
@@ -759,7 +759,7 @@ test "typing, commands and the approval dialog" {
     u.input.clear()
     for c in "do it".chars() { u.key(c, 0) }
     u.key(terminal.KEY_ENTER, 0)
-    assert u.jobs.len() == 1 && u.jobs[0] is .Turn { task: "do it", team: false }
+    assert u.jobs.len() == 1 && u.jobs[0] is .Turn { task: "do it", team: false, .. }
     u.now = 5000
     u.event(.Approve { name: "run_bash", detail: "sudo rm x", risk: .High })
     u.key('y', 0)
@@ -889,6 +889,34 @@ test "a long receipt folds to a few lines and a click opens it" {
     assert u.scroll == 0 && !a.contains("f3.txt")
     // A short one has nothing to unfold.
     assert !folds(Digest { commands: [Ran { command: "ls", ok: true }] })
+}
+
+test "a message that starts with a path is sent, and a wrong command comes back" {
+    for t in ["/Users/ana/notes.txt what is this", "/etc/hosts", "/a.png", "/tmp/x\nsecond line", " /tmp explain", "// a comment"] {
+        let u = demo_ui()
+        u.submit(t)
+        assert u.jobs.len() == 1 && u.jobs[0] is .Turn { task, .. } && task == t.trim() && u.palette().len() == 0
+    }
+    let u = demo_ui()
+    u.submit("/modles now")
+    assert u.jobs.len() == 0 && u.input.text() == "/modles now"
+    // Queued behind a turn, it is still a message afterwards.
+    u.input.clear()
+    u.running = true
+    u.submit(" /tmp explain")
+    u.event(.Idle)
+    assert u.jobs.len() == 1 && u.jobs[0] is .Turn { task, .. } && task == "/tmp explain"
+}
+
+test "attached pictures go with the message that names them" {
+    let u = demo_ui()
+    u.key('v', terminal.MOD_CTRL)
+    assert u.grab
+    u.attach("/tmp/a b.png")
+    u.attach("/tmp/c.png")
+    assert u.input.text() == "[Image #1] [Image #2] "
+    u.submit("what is in [Image #2]")
+    assert u.jobs[0] is .Turn { pasted, .. } && pasted.len() == 1 && pasted[0].path == "/tmp/c.png" && pasted[0].name == "[Image #2]"
 }
 
 test "clicking a tool opens its output" {
@@ -1041,7 +1069,7 @@ test "a first run leads from no provider to a running task" {
     u.event(.Status { locked: false, model: "gpt-a", endpoint: "openai", workdir: "/w", branch: "", context: 1000 })
     u.jobs = []
     u.event(.Idle)
-    assert u.jobs[0] is .Turn { task: "fix it", team: false }
+    assert u.jobs[0] is .Turn { task: "fix it", team: false, .. }
     for h in u.history { assert !h.contains("sekret") }
 }
 

@@ -11,6 +11,10 @@ pub struct Site {
     /// Hemogoblin's own folder.
     pub home: str
     pub env: Vec<str> = []
+    /// The user's own folder for passing files.
+    pub temp: str = "/tmp"
+    /// `workdir` is a scratch folder and not a project.
+    pub scratch: bool = false
     pub codegraph: bool = false
     /// Folders of installed skills and plugins, which may be read and never written.
     pub shelf: Vec<str> = []
@@ -46,6 +50,32 @@ pub fn target_of(name: str, args: std.json.Value) -> str {
     json_text(args, key).replace("\n", " ⏎ ")
 }
 
+/// Makes a new empty folder to work in without a project.
+pub fn new_scratch(home: str) -> Option<str> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("$home/scratch")
+    for n in 1..10_000u64 {
+        let p = "$home/scratch/scratch-$n"
+        if std.sys.Fs.exists(p) ?? true { continue }
+        return if (try std.sys.Fs.create_dir_mode(p, 0o700)) is .Ok(_) { .Some(std.sys.Fs.resolve(p) ?? p) } else { .None }
+    }
+    .None
+}
+
+pub fn is_scratch(home: str, dir: str) -> bool needs { std.sys.Fs } {
+    let base = std.sys.Fs.resolve("$home/scratch") ?? ""
+    !base.is_empty() && dir.starts_with("$base/")
+}
+
+/// Takes a scratch folder away if nothing was put in it: `rmdir` refuses any other.
+pub fn leave_scratch(site: Site) needs { std.sys.Process } {
+    if !site.scratch { return }
+    // Not [[run_program]], which stops at once when the user is leaving.
+    let c = std.sys.command("/bin/rmdir")
+    c.args = [site.workdir.clone()]
+    c.timeout_ns = 5_000_000_000
+    let _ = try std.sys.run_bytes(c, 4096)
+}
+
 fn failed(why: str) -> ToolResult { ToolResult { ok: false, output: "error: $why" } }
 fn done(output: str) -> ToolResult { ToolResult { ok: true, output: output.clone() } }
 
@@ -69,10 +99,10 @@ pub fn confine(workdir: str, path: str) -> Result<str, str> needs { std.sys.Fs }
 }
 
 /// [[confine]], minus Hemogoblin's own folder, which holds the API keys and may lie inside a project
-/// as wide as the home folder.
+/// as wide as the home folder. Scratch folders lie in it, and nothing else of it is inside them.
 fn reach(site: Site, path: str) -> Result<str, str> needs { std.sys.Fs } {
     match confine(site.workdir, path) {
-        .Ok(full) => if full == site.home || full.starts_with("${site.home}/") { .Err("$path is private to Hemogoblin") } else { .Ok(full.clone()) },
+        .Ok(full) => if !site.scratch && (full == site.home || full.starts_with("${site.home}/")) { .Err("$path is private to Hemogoblin") } else { .Ok(full.clone()) },
         .Err(why) => .Err(why.clone()),
     }
 }
@@ -445,5 +475,19 @@ test "changes made by shell commands are seen and can be rewound" {
             assert std.sys.Fs.read_text("$w/a.txt")? == "old\n" && std.sys.Fs.read_text("$w/b c.txt")? == "keep\n"
             assert !std.sys.Fs.exists("$w/d.txt")?
         }
+    }
+}
+
+test "a scratch folder is new, writable and the only part of the private folder in reach" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/u/.hemogoblin")?
+        std.sys.write_text("/u/.hemogoblin/auth.json", "sekret")?
+        let a = new_scratch("/u/.hemogoblin") ?? ""
+        let b = new_scratch("/u/.hemogoblin") ?? ""
+        assert a.ends_with("/scratch/scratch-1") && b.ends_with("/scratch/scratch-2")
+        assert is_scratch("/u/.hemogoblin", a) && !is_scratch("/u/.hemogoblin", "/u/app") && !is_scratch("/u/.hemogoblin", "/u/.hemogoblin")
+        let site = Site { workdir: a, user_home: "/u", home: "/u/.hemogoblin", scratch: true }
+        assert reach(site, "new.txt") is .Ok(_) && reach(site, "../../auth.json") is .Err(_)
+        assert reach(Site { workdir: "/u", user_home: "/u", home: "/u/.hemogoblin" }, ".hemogoblin/auth.json") is .Err(_)
     }
 }

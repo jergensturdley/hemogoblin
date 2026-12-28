@@ -263,7 +263,7 @@ pub fn Session.provider_rows(s: Session) -> Vec<ProviderRow> {
 /// Hosts that behave like real ones: `good` keys work, OpenRouter's list is public, and one custom
 /// server only answers under `/v1`.
 priv layer Llm.Hosts: Llm {
-    fn complete(_ep: Endpoint, _body: str) -> Reply fails { LlmError, Stopped } { Reply {} }
+    fn complete(_ep: Endpoint, _body: str, _hush: bool) -> Reply fails { LlmError, Stopped } { Reply {} }
     fn get(ep: Endpoint, path: str) -> str fails { LlmError } {
         let list = "{\"data\":[{\"id\":\"m1\"},{\"id\":\"text-embedding-3\"}]}"
         if ep.url.contains("openrouter.ai") && path == "/models" { return list }

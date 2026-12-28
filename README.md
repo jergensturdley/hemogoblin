@@ -72,7 +72,8 @@ Model lists refresh by themselves: local servers every 20 seconds, hosted ones e
 - **`/rewind`:** puts files back to before a turn, including files changed or deleted by shell commands. It skips any file you edited since.
 - **`/replay`:** plays a recorded run back. Nothing is executed.
 - **`/team <task>`:** architect, implementer, security auditor, test strategist, reviewer. Only the implementer can change files.
-- **Recovery:** retries with backoff, a circuit breaker after three hard failures, and compaction from recorded facts when the context fills up.
+- **Keeps going:** a turn doesn't end just because the model stopped calling tools. After work with tools it's asked, off screen, whether anything is left, and goes on if so, up to 10 times a turn. Its answer is the line above the receipt. Empty replies, replies cut off at the output limit and tool calls written as text are asked for again. The question costs one more request per turn; plain talk skips it.
+- **Recovery:** retries with backoff (about a minute once work is under way), a circuit breaker after three hard failures, and compaction from recorded facts when the context fills up.
 - **Context:** the limit comes from the provider: its model list, or for Ollama, LM Studio and llama.cpp the size the model is loaded with. Where nothing is advertised, as with OpenAI, 120k is assumed, and a refusal for length sets the real limit and the turn continues. With a very large window a long conversation is sent whole each step, which costs more; `--context` caps it.
 
 Type `/` for all commands, or `/help` for keys.

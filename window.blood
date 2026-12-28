@@ -201,7 +201,7 @@ test "refusals are recognized and give up their limit" {
 }
 
 priv layer Llm.Lists(hosted: str, ps: str, props: str): Llm {
-    fn complete(_ep: Endpoint, _body: str) -> Reply fails { LlmError, Stopped } { Reply {} }
+    fn complete(_ep: Endpoint, _body: str, _hush: bool) -> Reply fails { LlmError, Stopped } { Reply {} }
     fn get(ep: Endpoint, path: str) -> str fails { LlmError } {
         if path == "/models" { return hosted.clone() }
         if ep.url == GOOGLE && path == "/models/m" { return "{\"name\":\"models/m\",\"inputTokenLimit\":1048576}" }

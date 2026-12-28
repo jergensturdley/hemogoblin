@@ -186,7 +186,8 @@ pub service Hub {
 
 /// Sends one chat-completions request and streams it into [[Hub]] as it arrives.
 pub service Llm {
-    fn complete(ep: Endpoint, body: str) -> Reply fails { LlmError, Stopped };
+    /// With `hush` the text is only returned.
+    fn complete(ep: Endpoint, body: str, hush: bool) -> Reply fails { LlmError, Stopped };
     /// Fetches `path` under the endpoint and returns the body.
     fn get(ep: Endpoint, path: str) -> str fails { LlmError };
 }

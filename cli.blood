@@ -24,10 +24,6 @@ pub struct Options {
     context: u64,
     @cli.Command(help: "Seconds between checks for new local models, 15 times that for hosted ones; 0 never", default: "20")
     poll: u64,
-    @cli.Command(help: "Let sandboxed commands use the network")
-    net: bool,
-    @cli.Command(help: "Run commands without the sandbox; each one then needs approval")
-    no_sandbox: bool,
     @cli.Command(help: "Load nothing made for Claude Code, Codex or Pi")
     no_plugins: bool,
     @cli.Command(help: "Do not write the HTML run report")
@@ -83,7 +79,7 @@ pub fn parse_risk(s: str) -> Risk fails { BadOption } {
 }
 
 /// Resolves everything a session needs before the first turn.
-pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, Llm } fails { BadOption } {
+pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.sys.ProcSys, Llm } fails { BadOption } {
     let user_home = env_or("HOME")
     if user_home.is_empty() { fail BadOption { message: "HOME is not set" } }
     let home = env_or("HEMO_HOME")
@@ -98,8 +94,6 @@ pub fn open_session(o: Options) -> Session needs { std.sys.Env, std.sys.Fs, std.
         user_home: user_home.clone(),
         home: home.clone(),
         env: scrub_env(std.sys.inherited_env()),
-        sandboxed: !o.no_sandbox && sandbox_works(sandbox_profile(workdir, user_home, home, o.net)),
-        net: o.net,
         codegraph: std.sys.Fs.exists("$workdir/.codegraph") ?? false,
     }
     let s = Session {
@@ -155,7 +149,6 @@ pub layer Hub.Plain: Hub needs { std.sys.Stdio } {
         .Deny
     }
     fn cancelled() -> bool { false }
-    fn wish() -> Option<Confine> { .None }
 }
 
 pub fn plain_receipt(d: Digest) -> str {
@@ -173,7 +166,6 @@ pub fn plain_receipt(d: Digest) -> str {
 pub fn doctor(s: Session) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Llm, Hub } {
     let ok = true
     let line = "Hemogoblin $VERSION\nproject   ${s.site.workdir}\n"
-    line.push("sandbox   ${if s.site.sandboxed { "on" } else { "OFF: every command that is not read-only needs approval" }}\n")
     line.push("using     ${if s.ep.name.is_empty() { "no provider yet: run hemo and use /login" } else { "${s.ep.name} · ${if s.model.is_empty() { "no model chosen" } else { s.model.clone() }}" }}\n")
     if s.ep.name.is_empty() { ok = false }
     if !s.ep.name.is_empty() && !s.model.is_empty() {

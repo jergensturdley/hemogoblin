@@ -15,7 +15,7 @@ flowchart LR
     A -- endpoints --> P["Poller<br>watches model lists"]
     P -- model lists --> UI
     A -. curl .-> L[("Model provider")]
-    A -. sandbox-exec .-> S[("Shell commands")]
+    A -. sh .-> S[("Shell commands")]
 ```
 
 ## Why Blood fits
@@ -54,6 +54,12 @@ flowchart TD
 
 **Steps.** After 100 steps (`--max-steps`) the conversation is compacted and goes on, for up to 20 more rounds.
 
+## Running a command
+
+The command goes to `/bin/sh` in the project folder, in a process group of its own, with variables that look like keys or tokens removed. Its output and errors are read together, up to 40 KB. A small watcher sits beside it, blocked on a pipe the agent holds open: if the agent dies, even by `kill -9`, the pipe closes and the watcher kills the group.
+
+Before that, `risk.blood` rates the command from its text, looking at every part of a line such as `a && b | c`. The rating only decides [whether to ask](safety.md#approvals). Once it runs, only the time limit holds it back.
+
 ## Context
 
 The limit comes from the provider: its model list, or for Ollama, LM Studio and llama.cpp the size the model is loaded with. Where nothing is advertised, as with OpenAI, a budget of 120k prompt tokens is assumed. A refusal for length sets the real limit, and the turn continues.
@@ -87,7 +93,7 @@ Each turn is written to `~/.hemogoblin/runs` as it happens, which is what `/repl
 | `llm.blood`, `window.blood` | requests and streaming through curl; how much a model holds |
 | `auth.blood`, `signin.blood` | providers and saved keys; the sign-in screens and model list |
 | `agent.blood`, `team.blood` | the loop, and the team pipeline |
-| `tools.blood`, `proc.blood`, `risk.blood` | tools, sandboxed processes, risk rules |
+| `tools.blood`, `proc.blood`, `risk.blood` | tools, running commands, risk rules |
 | `store.blood`, `redact.blood`, `diff.blood` | logs, reports, rewind; secret masking; diffs |
 | `plugins.blood`, `hooks.blood`, `mcp.blood` | finding plugins, skills and commands; running hooks; MCP servers |
 | `ui.blood`, `view.blood`, `host.blood` | interface state, drawing, terminal loop and threads |

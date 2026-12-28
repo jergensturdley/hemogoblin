@@ -2,33 +2,37 @@
 
 [README](../README.md) · [Usage](usage.md) · [How it works](how-it-works.md) · [Plugins](plugins.md) · **Safety**
 
-Two things stand between the model and your machine: a sandbox around every command, and a question before anything risky. This page says what each one covers and what it doesn't.
+Commands the model writes run as you. What stands between them and your machine is a question before anything that looks risky. This page says what that covers and what it doesn't.
 
-## The sandbox
+## What commands can reach
 
-- Commands run under macOS `sandbox-exec`. They can write only in the project and temp folders, cannot read key stores such as `~/.ssh` and `~/.aws`, cannot reach the macOS Keychain, cannot change git hooks or config, and have no network unless you allow it.
-- The [sandbox and network buttons](usage.md#sandbox-and-network-buttons) change this while you work. Turning the sandbox off takes a confirmation, and commands you had allowed for the session are asked about again.
-- Everything else in your home folder is readable, and a command can change anything inside the project without asking unless you use `--ask-at medium`.
-- File tools refuse paths outside the project and paths through symlinks.
+- **There is no sandbox.** A command can read, change, delete or send out anything your account can, inside the project or not, and use the network.
+- Ordinary commands run without asking. `--ask-at medium` asks before every command that isn't read-only, and before every file change.
+- The risk check reads the text of a command. It can't see what a script or a program does once it runs, so a harmless-looking `npm test` can do anything the project's code does.
+- For code or tasks you don't trust, run Hemogoblin in a virtual machine or a separate account.
+- That includes Hemogoblin's own folder, where a command could change the settings and which plugins may run code.
+- File tools are narrower than the shell: they refuse paths outside the project and paths through symlinks.
 - Commands are tied to the agent: if it dies, even by `kill -9`, they stop.
-- Hooks and MCP servers from plugins run outside the sandbox, and only [after you allow them](plugins.md#allowing-code).
+- Hooks and MCP servers from plugins run only [after you allow them](plugins.md#allowing-code).
 
 ## Approvals
 
-| Risk | At the default setting |
-|---|---|
-| low, medium | runs without asking |
-| high | asks; you can allow it once, or that exact call for the session |
-| critical | always asks, even while permissions are skipped |
+| Risk | Examples | At the default setting |
+|---|---|---|
+| low | `ls`, `grep`, reading a file | runs |
+| medium | `npm test`, `curl`, `cp`, `rm` of single files, editing a file | runs |
+| high | `rm -r`, `git push`, `git reset --hard`, `sudo`, web fetches, MCP tools, anything that names a key store | asks; you can allow it once, or for the session |
+| critical | deleting the whole project or your home folder, a download piped into a shell, writing to a key store, file edits in `.git` | always asks, even while permissions are skipped |
 
-`--ask-at` moves the line. With `--no-sandbox`, every command that isn't read-only counts as high.
+`--ask-at` moves the line.
 
-- Risk is judged from the call itself, for every command in a line. Web fetches, pushes, recursive deletes, `sudo` and similar always ask at the default setting. With `--print` nobody can answer, so they are refused.
-- **Skipping permissions:** `Shift-Tab` or `/permissions` stops the questions after a confirmation, also in the middle of a turn, and the status line says so in red. The sandbox stays as it is. Critical calls still ask: writing to `.git` or to key stores, piping a download into a shell, deleting the whole project. It is never saved, so each start asks again.
-- Text from files, web pages and commands reaches the model marked as untrusted data, with an instruction not to follow orders in it. That lowers the risk of prompt injection and does not remove it; the sandbox and the approvals are what hold.
+- Risk is judged from the call itself, for every command in a line, and never from what the model says about it. With `--print` nobody can answer, so calls that would ask are refused.
+- The shell and the tools are judged differently in places. `curl` runs where the web fetch tool asks, and a command can write to `.git/hooks` where a file edit there asks.
+- **Skipping permissions:** `Shift-Tab` or `/permissions` stops the questions after a confirmation, also in the middle of a turn, and the status line says so in red. Critical calls still ask. It is never saved, so each start asks again.
+- Text from files, web pages and commands reaches the model marked as untrusted data, with an instruction not to follow orders in it. That lowers the risk of prompt injection and does not remove it; the approvals are what hold.
 
 ## Keys and logs
 
-- Saved API keys are in `~/.hemogoblin/auth.json`, unencrypted but readable only by you (mode 0600). The model's file tools and sandboxed shell cannot open it, and keys are removed from the shell's environment. With `--no-sandbox` a command you approve could read it.
+- Saved API keys are in `~/.hemogoblin/auth.json`, unencrypted but readable only by you (mode 0600). The model's file tools cannot open it, and keys are removed from the shell's environment. A command that names the file asks first, but one that reaches it another way could read it.
 - Requests go through the system `curl`, because Blood's own TLS is unaudited. Keys are passed on curl's stdin, never in its arguments. Plain `http` is allowed for a key only on your local network (private addresses, `.local`, `.lan` and bare host names); anything public needs `https`.
 - Replay logs and reports live in `~/.hemogoblin` (mode 0700, or `HEMO_HOME`) with recognizable secrets masked. Masking is pattern-based, so treat the logs as private.

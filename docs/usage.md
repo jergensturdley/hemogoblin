@@ -21,7 +21,9 @@ Model lists refresh by themselves: local servers every 20 seconds, hosted ones e
 
 ## What the model can use
 
-Read, write, edit, shell, list, search, web fetch, a question to you, skills, agents and MCP tools from plugins, and CodeGraph when the project has an index. Shell commands stop after 60 seconds unless the model asks for more, up to 600.
+Read, write, edit, shell, list, search, web fetch, a question to you, skills, agents and MCP tools from plugins, and CodeGraph when the project has an index. Shell commands run with your account's full access, network included, and stop after 60 seconds unless the model asks for more, up to 600.
+
+Calls that look risky ask you first, and so do web fetches and MCP tools. [Safety](safety.md#approvals) has the rules.
 
 ## Commands
 
@@ -37,7 +39,6 @@ Type `/` to see and filter them.
 | `/default-model [model]` | save the model for future runs |
 | `/dir <path>` | change the project folder |
 | `/permissions` | skip questions, or ask again |
-| `/sandbox [on\|off]`, `/net [on\|off]` | the same as the [buttons](#sandbox-and-network-buttons); alone, they say how things stand |
 | `/skills`, `/plugins` | what is installed, and [what plugins may run](plugins.md) |
 | `/effects`, `/sidebar`, `/quiet` | how much moves; the side panel; the model's reasoning |
 | `/new`, `/clear` | forget the conversation but keep the files; clear the screen |
@@ -59,17 +60,6 @@ Type `/` to see and filter them.
 
 Drag over the conversation or the prompt to select text; letting go copies it. Decoration stays out of the copy and wrapped lines come out whole. For the side panel and dialogs, use your terminal's own selection: hold Option in iTerm2, Fn in Terminal, or Shift in most others.
 
-## Sandbox and network buttons
-
-Two switches sit at the right end of the line above the prompt. Click one to flip it. It counts from the next command on, also in the middle of a turn, and the agent is told.
-
-| Button | On | Off |
-|---|---|---|
-| `sandbox` | commands are [confined](safety.md#the-sandbox); the default | commands run with your account's full access and ask first unless they only read; turning it off takes a confirmation |
-| `network` | commands may use the network | they may not; the default |
-
-`◌` means the click has not taken effect yet. With the sandbox off, commands use the network whatever the second button says. Neither choice is saved: the next start goes by its flags again. In a window under about 50 columns the buttons are hidden and the commands still work.
-
 ## Receipts
 
 Each turn ends with what it did, counted from tool results. More than three files or commands fold into a few lines: the first files, the number of commands, and the last failures. Click the receipt or press `Ctrl-O` for the whole list. `/report` opens it with the diffs.
@@ -83,15 +73,16 @@ Each turn ends with what it did, counted from tool results. More than three file
 | `--poll` | seconds between checks of local models; hosted ones are checked 15 times less often |
 | `-m, --model` | model name |
 | `-d, --dir` | project folder |
+| `--print` | plain output without the interface, for scripts; calls that would ask are refused |
+| `--doctor` | check the setup and exit |
 | `--team` | run the task through the team pipeline |
-| `--ask-at` | ask before calls at this risk or above: `medium`, `high` (default), `critical` |
-| `--net` | let sandboxed commands use the network |
-| `--no-sandbox` | no sandbox; every command that is not read-only then asks first |
+| `--ask-at` | ask before calls at this [risk](safety.md#approvals) or above: `medium`, `high` (default), `critical` |
 | `--no-plugins` | load nothing made for Claude Code, Codex or Pi |
 | `--effects` | how much moves: `off`, `calm` (default) or `full`; `/effects` changes and remembers it |
 | `--no-motion` | the same as `--effects off` (`NO_COLOR` does this too) |
 | `--context` | cap on prompt tokens; by default the model's own limit is used |
-| `--max-steps`, `--no-report`, `--keep-reports` | limits and reports |
+| `--max-steps` | steps before the conversation is compacted and continued; 100 by default |
+| `--no-report`, `--keep-reports` | write no HTML report; keep all of them instead of only the last |
 
 ## Side panel and effects
 
@@ -112,6 +103,7 @@ It costs about as much CPU as the calm look, 1 to 2% of a core.
 
 ## Limits
 
-- Only tested on macOS with Apple Silicon. Linux builds are untested and have no sandbox.
+- Only tested on macOS with Apple Silicon. Linux builds are untested.
+- Nothing confines commands: see [what they can reach](safety.md#what-commands-can-reach).
 - No web search and no parallel tool calls. `/replay` shows a recorded run and does not re-run it.
 - With hundreds of skills only part of the list fits in the prompt; the model finds the rest by searching.

@@ -35,8 +35,6 @@ pub enum Modal {
     Plugin { id: str, title: str, detail: str, choices: Vec<str>, values: Vec<str> }
     /// Asks before permissions are skipped.
     Skip
-    /// Asks before the sandbox goes off.
-    Unbox
 }
 
 pub struct Row {
@@ -54,8 +52,6 @@ pub enum Msg {
     Ev(Event)
     Choose(u64)
     Command(u64)
-    /// The sandbox button, or else the network button.
-    Flip(bool)
 }
 
 pub struct Ui {
@@ -74,7 +70,7 @@ pub struct Ui {
     pub modal: Modal = .None
     /// When the modal opened: keys typed before it could be read are ignored.
     pub modal_at: u64 = 0
-    /// A question from the worker that waits behind [[Modal.Skip]] or [[Modal.Unbox]].
+    /// A question from the worker that waits behind [[Modal.Skip]].
     pub held: Modal = .None
     /// Risky calls run without asking. Never saved: every start asks again.
     pub skip: bool = false
@@ -122,12 +118,6 @@ pub struct Ui {
     pub endpoint: str = ""
     pub workdir: str = ""
     pub branch: str = ""
-    pub sandboxed: bool = false
-    pub net: bool = false
-    /// What the buttons were set to and the worker has not confirmed yet.
-    pub wish: Option<Confine> = .None
-    /// The same, until the host has passed it on.
-    pub wished: Option<Confine> = .None
     pub context: u64 = 120_000
     pub replay_speed: u64 = 2
     pub quiet: bool = false
@@ -160,8 +150,6 @@ pub fn commands() -> Vec<Command> {
         Command { name: "/last", args: "[n]", about: "show a tool's full output" },
         Command { name: "/dir", args: "<path>", about: "change the project folder" },
         Command { name: "/permissions", args: "", about: "skip permission prompts, or ask again" },
-        Command { name: "/net", args: "[on|off]", about: "network for sandboxed commands" },
-        Command { name: "/sandbox", args: "[on|off]", about: "how commands are confined" },
         Command { name: "/skills", args: "", about: "installed skills" },
         Command { name: "/plugins", args: "", about: "plugins from Claude Code, Codex and Pi" },
         Command { name: "/quiet", args: "", about: "hide or show the model's reasoning" },
@@ -221,7 +209,7 @@ fn Ui.put(mut u: Ui, move m: Modal, sel: u64) {
         if !u.stop { u.note(.Info, "$name allowed without asking · ${risk.label()} risk") }
         return
     }
-    if u.modal is .Skip | .Unbox { u.held = move m; return }
+    if u.modal is .Skip { u.held = move m; return }
     u.open_modal(move m, sel)
 }
 
@@ -250,32 +238,6 @@ fn Ui.bring_back(mut u: Ui) {
     if waiting is .None { return }
     let critical = waiting is .Approve { risk: .Critical, .. }
     u.put(move waiting, if critical { 2 } else { 0 })
-}
-
-// ---- sandbox and network ----
-
-/// As the buttons show it: what was asked for, confirmed or not.
-pub fn Ui.confine(u: Ui) -> Confine { u.wish ?? Confine { sandboxed: u.sandboxed, net: u.net } }
-
-fn Ui.set_confine(mut u: Ui, c: Confine) {
-    if c == u.confine() { return }
-    u.wish = .Some(c)
-    u.wished = .Some(c)
-    // A running turn looks before each call; otherwise the worker has to be told.
-    if !u.running { u.jobs.push(.Reconfine) }
-}
-
-/// A click on one of the buttons. Only turning the sandbox off takes a confirmation.
-pub fn Ui.flip(mut u: Ui, sandbox: bool) {
-    if !(u.modal is .None) { return }
-    let c = u.confine()
-    if sandbox {
-        if c.sandboxed { u.open_modal(.Unbox, 1) } else { u.set_confine(Confine { sandboxed: true, net: c.net }) }
-    } else if c.sandboxed {
-        u.set_confine(Confine { sandboxed: true, net: !c.net })
-    } else {
-        u.note(.Info, "with the sandbox off, commands use the network anyway")
-    }
 }
 
 // ---- events from the worker ----
@@ -313,7 +275,6 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
         }
         .Note { level, text } => { u.streaming = false; u.note(level, text) }
         .Lane { role, status, tokens } => u.lane(role, status, tokens),
-        .Sandbox { .. } => {}
         .Ask { question, options, .. } => {
             u.meters.enter(.You, u.now)
             let shown: Vec<str> = []
@@ -353,14 +314,12 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
                 u.open_modal(.Picker { what: .Plugin, title: "Plugins   ● on   ◐ on, its code waits   ○ off", items, values }, 0)
             }
         }
-        .Status { locked, model, endpoint, workdir, branch, sandboxed, net, context } => {
+        .Status { locked, model, endpoint, workdir, branch, context } => {
             u.locked = locked
             u.model = model.clone()
             u.endpoint = endpoint.clone()
             u.workdir = workdir.clone()
             u.branch = branch.clone()
-            u.sandboxed = sandboxed
-            u.net = net
             u.context = context
         }
         .TurnDone { digest, report } => {
@@ -368,12 +327,6 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
             u.meters.finish(digest.status == "done", u.now)
             if !u.replaying { u.digests.push(digest.clone()) }
             u.push(.Receipt { digest: digest.clone(), report: report.clone() })
-        }
-        .Confined { asked, now } => {
-            u.sandboxed = now.sandboxed
-            u.net = now.net
-            // A later click may still be on its way.
-            if u.wish is .Some(w) && w == asked { u.wish = .None }
         }
         .Replay { on } => {
             u.replaying = on
@@ -385,8 +338,6 @@ pub fn Ui.event(mut u: Ui, move e: Event) {
             // Nobody is waiting on these any more; a picker the job opened stays.
             if u.modal is .Approve { .. } | .Ask { .. } { u.modal = .None }
             u.held = .None
-            // Clicked after the turn's last call.
-            if u.wish is .Some(_) { u.jobs.push(.Reconfine) }
             if !u.queued.is_empty() && !u.model.is_empty() {
                 let next = std.mem.replace(mut u.queued, "")
                 let team = std.mem.replace(mut u.queued_team, false)
@@ -550,12 +501,6 @@ fn Ui.command(mut u: Ui, text: str) {
         "/usage" => u.usage_table(),
         "/last" => u.last(std.num.parse_u64(rest) ?? 1),
         "/dir" => if rest.is_empty() { u.note(.Info, u.workdir.clone()) } else { u.jobs.push(.Dir(rest)) },
-        "/net" => if (rest == "on" || rest == "off") && u.confine().sandboxed { u.set_confine(Confine { sandboxed: true, net: rest == "on" }) } else if !u.confine().sandboxed { u.flip(false) } else { u.note(.Info, "network is ${if u.net { "on" } else { "off" }} for sandboxed commands · /net on or /net off") },
-        "/sandbox" => if (rest == "on" || rest == "off") { if u.confine().sandboxed != (rest == "on") { u.flip(true) } } else { u.note(if u.sandboxed { .Good } else { .Warn }, if u.sandboxed {
-            "sandbox on: commands write only in the project and temp folders, cannot read ~/.ssh and other key stores, and have ${if u.net { "network access" } else { "no network" }}"
-        } else {
-            "sandbox off: every command that is not read-only asks you first · /sandbox on"
-        }) },
         "/skills" => u.jobs.push(.Skills),
         "/plugins" => u.jobs.push(.Plugins),
         "/quiet" => {
@@ -730,7 +675,7 @@ fn Ui.interrupt(mut u: Ui) {
 
 /// Closes a dialog the worker is waiting on with the safe answer.
 fn Ui.refuse(mut u: Ui) {
-    if u.modal is .Skip | .Unbox { u.modal = std.mem.replace(mut u.held, .None) }
+    if u.modal is .Skip { u.modal = std.mem.replace(mut u.held, .None) }
     match u.modal {
         .Approve { .. } => u.answers.push(.Ruling(.Deny)),
         .Ask { .. } => u.answers.push(.Text(.None)),
@@ -778,13 +723,13 @@ pub fn filtered(items: Vec<str>, filter: str) -> Vec<u64> {
 }
 
 fn Ui.modal_key(mut u: Ui, code: u32, mods: u8) {
-    if code == terminal.KEY_ESCAPE { if u.modal is .Skip | .Unbox { u.choose(1) } else { u.refuse() }; return }
+    if code == terminal.KEY_ESCAPE { if u.modal is .Skip { u.choose(1) } else { u.refuse() }; return }
     if u.modal is .Prompt { .. } { u.prompt_key(code, mods); return }
     let step: i64 = if code == terminal.KEY_UP || code == terminal.KEY_LEFT { -1 } else if code == terminal.KEY_DOWN || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB { 1 } else { 0 }
     let choices: u64 = match u.modal {
         .Picker { items, .. } => filtered(items, u.filter).len(),
         .Approve { .. } => 3,
-        .Skip | .Unbox => 2,
+        .Skip => 2,
         .Plugin { choices, .. } => choices.len(),
         .Ask { options, .. } => options.len(),
         _ => 0,
@@ -808,7 +753,7 @@ fn Ui.modal_key(mut u: Ui, code: u32, mods: u8) {
         if code == terminal.KEY_ENTER { u.choose(u.sel) }
         return
     }
-    if u.modal is .Skip | .Unbox {
+    if u.modal is .Skip {
         if code == 'y' { u.choose(0) } else if code == 'n' { u.choose(1) } else if code == terminal.KEY_ENTER { u.choose(u.sel) }
         return
     }
@@ -860,10 +805,6 @@ pub fn Ui.choose(mut u: Ui, at: u64) {
             if values[at].is_empty() { u.jobs.push(.Plugins) } else { u.jobs.push(.SetPlugin { id, what: values[at].clone() }) }
         },
         .Skip => u.settle_skip(at == 0),
-        .Unbox => {
-            if at == 0 { u.set_confine(Confine { sandboxed: false, net: u.confine().net }) }
-            u.bring_back()
-        }
         .Approve { .. } => u.answers.push(.Ruling(if at == 0 { .Once } else if at == 1 { .Always } else { .Deny })),
         .Ask { options, .. } => {
             let typed = u.input.text().trim()

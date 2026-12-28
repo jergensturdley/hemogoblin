@@ -14,12 +14,12 @@ Hemogoblin uses the plugins you already installed with Claude Code, Codex and Pi
 
 ## Allowing code
 
-`/plugins` lists them all. Skills, commands and agents work at once. Hooks and MCP servers are programs that run **outside the sandbox with your account's access**, so they stay off until you open the plugin there, see what it would run, and allow it. That yes covers the files as they are: after an update you are asked again. Packages inside a plugin's `node_modules` or `.venv` are not part of that check, and neither is what a server downloads when it starts, as with `npx`.
+`/plugins` lists them all. Skills, commands and agents work at once. Hooks and MCP servers are programs that start **on their own, with your account's full access**, so they stay off until you open the plugin there, see what it would run, and allow it. That yes covers the files as they are: after an update you are asked again. Packages inside a plugin's `node_modules` or `.venv` are not part of that check, and neither is what a server downloads when it starts, as with `npx`.
 
 - A hook can block a call, change it, or make it ask you. It cannot skip an approval, even if it answers "allow".
 - MCP calls ask first; "allow this tool for the session" covers later ones.
 - Hooks and servers do not get your API keys. A server's settings can name a variable, such as `${GITHUB_TOKEN}`; the dialog shows which.
-- Plugins inside the project, or anywhere else the sandbox can write, cannot have their code allowed.
+- Plugins inside the project or a temp folder cannot have their code allowed.
 
 ## What doesn't work
 

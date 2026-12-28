@@ -427,7 +427,6 @@ fn sidebar(mut u: Ui, mut v: tui.View<Msg>, h: u64) {
             pair(mut v, "tokens", fmt_tokens(sum), BONE)
             pair(mut v, "models", "${u.model_count()}", BONE)
             pair(mut v, "asks", if u.skip { "critical only" } else { "before risk" }, if u.skip { AMBER } else { GREEN })
-            pair(mut v, "sandbox", if u.sandboxed { if u.net { "on, with network" } else { "on" } } else { "OFF" }, if u.sandboxed { GREEN } else { AMBER })
         }
     }
 }
@@ -453,29 +452,8 @@ fn header(u: Ui, mut v: tui.View<Msg>, w: u64) {
     }
 }
 
-/// A switch at the end of the status line. `◌` is a click that has not taken effect yet.
-fn button(mut v: tui.View<Msg>, text: str, on: bool, waits: bool, pen: tui.Style, bg: u32, move m: Msg) {
-    let label = " ${if waits { "◌" } else if on { "◉" } else { "○" }} $text "
-    v.rich(row_of(text_width(label), bg)) { mut v => v.span(label, pen) }
-    v.on_click(move m)
-}
-
-/// What is going on, and the sandbox and network buttons where they fit.
+/// What is going on.
 fn status(mut u: Ui, mut v: tui.View<Msg>, w: u64) {
-    let c = u.confine()
-    let boxed = if c.sandboxed { "sandbox" } else { "sandbox OFF" }
-    let need = boxed.len() + "network".len() + 9
-    if w < need + 24 { status_text(mut u, mut v, w); return }
-    v.row(tui.Box { width: .Fixed(w.to_u16()), height: .Fixed(1) }) { mut v =>
-        status_text(mut u, mut v, w - need)
-        button(mut v, boxed, c.sandboxed, c.sandboxed != u.sandboxed, if c.sandboxed { style(GREEN, RAISED) } else { strong(0xFFFFFF, 0xB4061E) }, if c.sandboxed { RAISED } else { 0xB4061E }, .Flip(true))
-        v.spacer(.Fixed(1), .Fixed(1))
-        let net = c.net || !c.sandboxed
-        button(mut v, "network", net, c.sandboxed && c.net != u.net, if net { strong(AMBER, RAISED) } else { style(DIM, RAISED) }, RAISED, .Flip(false))
-    }
-}
-
-fn status_text(mut u: Ui, mut v: tui.View<Msg>, w: u64) {
     v.rich(row_of(w, BG)) { mut v =>
         // First, so that no width and no other message hides it.
         if u.skip { v.span(" SKIPPING PERMISSIONS ", strong(0xFFFFFF, 0xB4061E)) }
@@ -584,31 +562,13 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
             let lead = Pen { bg: PANEL }
             let text: Vec<Line> = wrap_plain("Commands, web fetches and file changes will run without asking, until you switch this off or leave.", inner, "", lead)
             text.push(Line { fill: PANEL })
-            text.append_move(if u.sandboxed {
-                wrap_plain("The sandbox stays on: commands cannot write outside the project and temp folders${if u.net { ", but they can use the network" } else { " or use the network" }}. Web fetches are not sandboxed and could send data out.", inner, "", lead)
-            } else {
-                wrap_plain("The sandbox is OFF: commands could change, delete or send out anything your account can reach.", inner, "", Pen { fg: 0xFF7A85, bg: PANEL, bold: true })
-            })
+            text.append_move(wrap_plain("Commands could then change, delete or send out anything your account can reach.", inner, "", Pen { fg: 0xFF7A85, bg: PANEL, bold: true }))
             text.push(Line { fill: PANEL })
-            text.append_move(wrap_plain("Critical calls still ask, such as writing to .git or deleting the whole project.", inner, "", Pen { fg: DIM, bg: PANEL }))
+            text.append_move(wrap_plain("Critical calls still ask, such as deleting the whole project or piping a download into a shell.", inner, "", Pen { fg: DIM, bg: PANEL }))
             for l in text { draw_line(mut v, l, inner) }
             v.spacer(.Fixed(1), .Fixed(1))
             choice(mut v, inner, sel == 0, "y  skip permissions", 0)
             choice(mut v, inner, sel == 1, "n  keep asking", 1)
-        },
-        .Unbox => dialog(mut v, w, "Turn the sandbox off?", BLOOD) { mut v =>
-            let lead = Pen { bg: PANEL }
-            let text: Vec<Line> = wrap_plain("Shell commands will run with your account's full access: every file you can reach, keys included, and the network.", inner, "", lead)
-            text.push(Line { fill: PANEL })
-            text.append_move(if u.skip {
-                wrap_plain("You are skipping permissions, so only critical calls will ask first.", inner, "", Pen { fg: 0xFF7A85, bg: PANEL, bold: true })
-            } else {
-                wrap_plain("Every command that is not read-only will ask you first.", inner, "", lead)
-            })
-            for l in text { draw_line(mut v, l, inner) }
-            v.spacer(.Fixed(1), .Fixed(1))
-            choice(mut v, inner, sel == 0, "y  turn it off", 0)
-            choice(mut v, inner, sel == 1, "n  keep it on", 1)
         },
         .Ask { question, options } => dialog(mut v, w, "The agent asks", STEEL) { mut v =>
             for l in wrap_plain(question, inner, "", Pen { bg: PANEL }) { draw_line(mut v, l, inner) }
@@ -700,7 +660,7 @@ pub fn draw(mut u: Ui, mut v: tui.View<Msg>) {
         return
     }
     // A question that was answered hands the time back to the tool.
-    if u.meters.phase == .You && !(u.modal is .Approve { .. } | .Ask { .. } | .Skip | .Unbox) { u.meters.enter(.Tool, u.now) }
+    if u.meters.phase == .You && !(u.modal is .Approve { .. } | .Ask { .. } | .Skip) { u.meters.enter(.Tool, u.now) }
     u.meters.tick(u.now, if u.prompts.len() > 0 { u.prompts[u.prompts.len() - 1] } else { 0 }, u.lively)
     let side = u.sidebar && cols >= 100
     let main = if side { cols - SIDE } else { cols }
@@ -734,7 +694,7 @@ pub fn draw(mut u: Ui, mut v: tui.View<Msg>) {
 
 priv fn demo_ui() -> Ui {
     let u = Ui.new(true)
-    u.event(.Status { locked: false, model: "coder", endpoint: "local", workdir: "/w/app", branch: "main", sandboxed: true, net: false, context: 1000 })
+    u.event(.Status { locked: false, model: "coder", endpoint: "local", workdir: "/w/app", branch: "main", context: 1000 })
     u
 }
 
@@ -822,7 +782,7 @@ test "skipping permissions takes a yes, works on a waiting question and still as
     // From inside the question; Enter lands on "keep asking" and brings the question back.
     u.key(terminal.KEY_TAB, terminal.MOD_SHIFT)
     draw_app(mut a, mut u)
-    assert a.contains("Skip permissions?") && a.contains("sandbox stays on") && u.answers.len() == 0
+    assert a.contains("Skip permissions?") && a.contains("Commands could then change") && u.answers.len() == 0
     u.now = 6000
     u.key(terminal.KEY_ENTER, 0)
     assert !u.skip && u.modal is .Approve { .. } && u.answers.len() == 0
@@ -929,51 +889,6 @@ test "a long receipt folds to a few lines and a click opens it" {
     assert u.scroll == 0 && !a.contains("f3.txt")
     // A short one has nothing to unfold.
     assert !folds(Digest { commands: [Ran { command: "ls", ok: true }] })
-}
-
-test "the sandbox and network buttons switch, and only sandbox off asks" {
-    let u = demo_ui()
-    let a = tui.TestApp.new<Msg>(120, 40)
-    draw_app(mut a, mut u)
-    let y = find_row(a, 40, "◉ sandbox   ○ network")
-    assert y < 40
-    u.flip(false)
-    assert u.wished is .Some(w) && w.net && w.sandboxed && u.jobs.len() == 1 && u.jobs[0] is .Reconfine
-    draw_app(mut a, mut u)
-    assert a.contains("◌ network")
-    u.event(.Confined { asked: Confine { sandboxed: true, net: true }, now: Confine { sandboxed: true, net: true } })
-    draw_app(mut a, mut u)
-    assert a.contains("◉ network") && u.wish is .None
-    // Off needs a yes, and Enter lands on no.
-    u.now = 1000
-    u.flip(true)
-    draw_app(mut a, mut u)
-    assert a.contains("Turn the sandbox off?") && u.confine().sandboxed
-    u.now = 2000
-    u.key(terminal.KEY_ENTER, 0)
-    assert u.modal is .None && u.confine().sandboxed
-    // While a turn runs, a question behind the confirmation is kept and no job is queued.
-    u.jobs = []
-    u.running = true
-    u.flip(true)
-    u.event(approval(.High))
-    assert u.modal is .Unbox && u.answers.len() == 0
-    u.now = 3000
-    u.key('y', 0)
-    assert u.modal is .Approve { .. } && !u.confine().sandboxed && u.jobs.len() == 0
-    u.now = 4000
-    u.key('n', 0)
-    // The turn ended without another call, so the worker is told now.
-    u.event(.Idle)
-    assert u.jobs.len() == 1 && u.jobs[0] is .Reconfine
-    draw_app(mut a, mut u)
-    assert a.contains("sandbox OFF")
-    // A sandbox that will not start leaves the button off and not waiting.
-    u.event(.Confined { asked: Confine { sandboxed: false, net: true }, now: Confine { sandboxed: false, net: true } })
-    u.flip(true)
-    assert u.confine().sandboxed
-    u.event(.Confined { asked: Confine { sandboxed: true, net: true }, now: Confine { sandboxed: false, net: true } })
-    assert !u.confine().sandboxed && u.wish is .None
 }
 
 test "clicking a tool opens its output" {
@@ -1093,7 +1008,7 @@ priv fn rows_for_test() -> Vec<ProviderRow> {
 test "a first run leads from no provider to a running task" {
     let u = Ui.new(false)
     let a = tui.TestApp.new<Msg>(110, 34)
-    u.event(.Status { locked: true, model: "", endpoint: "", workdir: "/w", branch: "", sandboxed: true, net: false, context: 1000 })
+    u.event(.Status { locked: true, model: "", endpoint: "", workdir: "/w", branch: "", context: 1000 })
     u.queued = "fix it"
     u.event(.Idle)
     assert u.jobs.len() == 0
@@ -1123,7 +1038,7 @@ test "a first run leads from no provider to a running task" {
     u.now = 20_000
     u.key(terminal.KEY_ENTER, 0)
     assert u.jobs[0] is .Model { provider: "openai", name: "gpt-a", save: false }
-    u.event(.Status { locked: false, model: "gpt-a", endpoint: "openai", workdir: "/w", branch: "", sandboxed: true, net: false, context: 1000 })
+    u.event(.Status { locked: false, model: "gpt-a", endpoint: "openai", workdir: "/w", branch: "", context: 1000 })
     u.jobs = []
     u.event(.Idle)
     assert u.jobs[0] is .Turn { task: "fix it", team: false }

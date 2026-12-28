@@ -1,4 +1,4 @@
-/// Running commands: the macOS sandbox profile, timeouts, output caps and cancellation.
+/// Running commands: timeouts, output caps and cancellation.
 namespace hemo
 
 const MAX_OUTPUT: u64 = 40_000
@@ -11,38 +11,6 @@ pub struct RunResult {
 }
 
 pub fn RunResult.ok(r: RunResult) -> bool { r.code == 0 && !r.timed_out && !r.stopped }
-
-/// A path as a sandbox-profile string literal.
-fn sb_quote(p: str) -> str { "\"${p.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
-
-/// Reads are open except for credential stores, the Keychain service and Hemogoblin's own keys; writes stay in the project and temp folders; git
-/// hooks and config stay read-only because git would run them outside the sandbox.
-pub fn sandbox_profile(workdir: str, user_home: str, home: str, net: bool) -> str {
-    let p = "(version 1)(deny default)(allow process-exec)(allow process-fork)(allow signal (target same-sandbox))(allow sysctl-read)(allow mach-lookup)(allow ipc-posix-shm)(allow file-ioctl)(allow file-read*)"
-    p.push("(deny file-read*")
-    for d in ["/.ssh", "/.aws", "/.gnupg", "/.kube", "/.docker/config.json", "/.netrc", "/.config/gh", "/Library/Keychains"] {
-        p.push(" (subpath ${sb_quote("$user_home$d")})")
-    }
-    p.push(" (literal ${sb_quote("$home/auth.json")}) (literal ${sb_quote("$home/auth.json.new")})")
-    p.push(")(allow file-write* (subpath ${sb_quote(workdir)}) (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/dev\"))")
-    p.push("(deny file-write* (subpath ${sb_quote("$workdir/.git/hooks")}) (literal ${sb_quote("$workdir/.git/config")}) (subpath ${sb_quote(home)}))")
-    p.push("(deny mach-lookup (global-name \"com.apple.SecurityServer\") (global-name \"com.apple.securityd.xpc\"))")
-    p.push(if net { "(allow network*)" } else { "(deny network*)" })
-    p
-}
-
-/// Whether `sandbox-exec` accepts the real profile here, tried rather than assumed.
-pub fn sandbox_works(profile: str) -> bool needs { std.sys.Process } {
-    let c = std.sys.command("/usr/bin/sandbox-exec")
-    c.args = ["-p", profile.clone(), "/usr/bin/true"]
-    c.timeout_ns = 5_000_000_000
-    (try std.sys.run_bytes(c, 4096)) is .Ok(_) && sandbox_status(c)
-}
-
-fn sandbox_status(c: std.sys.Command) -> bool needs { std.sys.Process } {
-    let r = try std.sys.run_bytes(c, 4096)
-    match r { .Ok(o) => o.status is .Code(0), .Err(_) => false }
-}
 
 /// The model's shell must not see the keys this process was started with.
 pub fn scrub_env(env: Vec<str>) -> Vec<str> {
@@ -192,12 +160,6 @@ test "child environments lose their secrets" {
     assert env.len() == 2 && env[0] == "PATH=/bin" && env[1] == "HOME=/u"
 }
 
-test "a quote in the project path cannot open the profile" {
-    let p = sandbox_profile("/w\") (allow default", "/u", "/u/h", false)
-    assert p.contains("(subpath \"/w\\\") (allow default\")")
-    assert p.contains("(deny network*)")
-}
-
 test "tethered commands keep their output, exit code and time limit" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live, Hub.Silent } {
         let r = run_tethered("/bin/sh", ["-c", "echo hi; echo err >&2; exit 3"], "/", [], 5000)
@@ -217,28 +179,5 @@ test "a fed program gets its input, and both outputs come back" {
         assert run_fed("/bin/sh", ["-c", "sleep 9"], "/", [], "", 300, 1000, true).timed_out
         assert run_fed("/bin/sh", ["-c", "yes | head -c 200000"], "/", [], "", 5000, 1_000_000, true).out.len() == 200_000
         assert run_fed("/nowhere", [], "/", [], "", 300, 1000, true).code == 127
-    }
-}
-
-test "the sandbox confines a real command" {
-    if !(std.os.target() is .MacOs) { return }
-    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, Hub.Silent } {
-        let dir = std.r#test.TempDir.with_prefix("hemo")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = std.sys.Fs.resolve(dir.path())?
-        let w = "$root/w"
-        // Not under the temp folders the profile allows, so the write is really refused.
-        let home = std.sys.Env.var("HOME") ?? "/"
-        std.sys.Fs.make_dir_all("$w/.git/hooks")?
-        std.sys.Fs.make_dir_all("$w/state")?
-        std.sys.write_text("$w/state/auth.json", "sekret")?
-        let profile = sandbox_profile(w, home, "$w/state", false)
-        let script = "echo in > in.txt; echo x > .git/hooks/h; echo x > $home/.hemo-sandbox-probe; ls $home/.ssh >/dev/null; cat state/auth.json; echo y > state/auth.json; mv state gone; security list-keychains; cat in.txt"
-        let r = run_tethered("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script], w, [], 5000)
-        assert r.output.ends_with("in\n")
-        assert !r.output.contains("sekret") && !r.output.contains("keychain-db")
-        assert std.sys.Fs.read_text("$w/state/auth.json")? == "sekret"
-        assert !std.sys.Fs.exists("$w/.git/hooks/h")?
-        assert !std.sys.Fs.exists("$home/.hemo-sandbox-probe")?
     }
 }

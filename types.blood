@@ -55,10 +55,6 @@ pub struct LlmError {
     pub message: str
 }
 
-/// What holds shell commands back.
-@derive(Copy, Eq, std.Json)
-pub struct Confine { pub sandboxed: bool, pub net: bool }
-
 /// The user stopped the turn.
 @derive(Copy)
 pub struct Stopped {}
@@ -154,7 +150,6 @@ pub enum Event {
     Tokens { usage: Usage }
     Note { level: Level, text: str }
     Lane { role: str, status: LaneStatus, tokens: u64 }
-    Sandbox { total: u64, sandboxed: u64, timed_out: u64 }
     Ask { question: str, options: Vec<str>, free: bool }
     Approve { name: str, detail: str, risk: Risk }
     /// The models a provider serves right now.
@@ -170,9 +165,7 @@ pub enum Event {
     /// Commands and skills the user can start with a slash.
     Extras { names: Vec<str>, hints: Vec<str>, abouts: Vec<str> }
     Plugins { rows: Vec<PluginRow> }
-    Status { locked: bool, model: str, endpoint: str, workdir: str, branch: str, sandboxed: bool, net: bool, context: u64 }
-    /// The buttons' `asked` was dealt with, and this is how things stand.
-    Confined { asked: Confine, now: Confine }
+    Status { locked: bool, model: str, endpoint: str, workdir: str, branch: str, context: u64 }
     /// Recorded events follow until `on` is false.
     Replay { on: bool }
     /// The worker is idle again.
@@ -188,8 +181,6 @@ pub service Hub {
     fn ask(question: str, options: Vec<str>, free: bool) -> Option<str>;
     fn approve(name: str, detail: str, risk: Risk) -> Verdict;
     fn cancelled() -> bool;
-    /// What the user last set with the sandbox and network buttons, once.
-    fn wish() -> Option<Confine>;
 }
 
 /// Sends one chat-completions request and streams it into [[Hub]] as it arrives.
@@ -215,8 +206,6 @@ pub enum Job {
     Rewind { turn: u64 }
     Runs
     Replay { path: str, speed: u64 }
-    /// Applies the sandbox and network buttons between turns.
-    Reconfine
     Skills
     Plugins
     /// Remembers how much moves.

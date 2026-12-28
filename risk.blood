@@ -1,5 +1,5 @@
 /// How dangerous a tool call looks, judged from the call itself and never from what the model says
-/// about it. This decides when to ask; the sandbox is what actually confines a command.
+/// about it. This only decides when to ask: a command that runs has the user's full access.
 namespace hemo
 
 /// Programs that only read and cannot be told to run another. `rg` is missing on purpose: its
@@ -33,7 +33,7 @@ pub fn assess(name: str, args: std.json.Value) -> Risk {
 fn assess_write(path: str, body: str) -> Risk {
     if sensitive_path(path) { return .Critical }
     let p = "/${std.text.lower(path)}"
-    // Git runs hooks and config commands outside the sandbox.
+    // Git later runs whatever its hooks and config name.
     if p.contains("/.git/") { return .Critical }
     let leaf = leaf_name(p)
     if leaf == ".env" || leaf.starts_with(".env.") { return .High }

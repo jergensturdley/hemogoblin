@@ -1,6 +1,6 @@
 /// Plugins made for Claude Code, Codex and Pi, read where those programs installed them. Skills,
-/// commands and agents are text and load at once. Hooks and MCP servers are programs that run outside
-/// the sandbox, so they stay off until the user allows them for exactly the files that are there.
+/// commands and agents are text and load at once. Hooks and MCP servers are programs that run
+/// unasked, so they stay off until the user allows them for exactly the files that are there.
 namespace hemo
 
 pub struct Skill {
@@ -578,8 +578,8 @@ pub fn find_plugins(site: Site) -> Vec<Plugin> needs { std.sys.Fs } {
 
 // ---- trust ----
 
-/// Whether the sandbox lets a command change files here. Code from such a place could be rewritten by
-/// the model and then run outside the sandbox.
+/// Whether this is in the project or a temp folder, where the agent changes files all the time. Code
+/// there could be its own work, so it is never run as a plugin.
 priv fn writable_place(site: Site, root: str) -> bool {
     for d in [site.workdir.clone(), "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"] { if root == d || root.starts_with("$d/") { return true } }
     false
@@ -705,7 +705,7 @@ pub fn Session.set_plugin(mut s: Session, id: str, what: str) -> (Level, str) ne
         if p.id != id { continue }
         name = p.name.clone()
         if what == "trust" {
-            if writable_place(s.site, p.root) { return (.Bad, "$name lives where the agent's own commands can write, so its code stays off") }
+            if writable_place(s.site, p.root) { return (.Bad, "$name lives in the project or a temp folder, where the agent works, so its code stays off") }
             print = fingerprint(p)
             if print.is_empty() { return (.Bad, "$name has too many files to check, so its code stays off") }
         }
@@ -1031,7 +1031,7 @@ test "plugins from all three programs load, and code waits for a yes" {
         assert s.shelf.hooks.len() == 0
         let _ = s.set_plugin("tools@m", "off")
         assert s.shelf.skills.len() == 1
-        // Code the sandbox could rewrite is never allowed.
+        // Code in the project is never allowed.
         s.site.workdir = "/u"
         assert s.set_plugin("tools@m", "trust").0 == .Bad
     }

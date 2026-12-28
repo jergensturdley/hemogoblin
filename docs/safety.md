@@ -7,6 +7,7 @@ Two things stand between the model and your machine: a sandbox around every comm
 ## The sandbox
 
 - Commands run under macOS `sandbox-exec`. They can write only in the project and temp folders, cannot read key stores such as `~/.ssh` and `~/.aws`, cannot reach the macOS Keychain, cannot change git hooks or config, and have no network unless you allow it.
+- The [sandbox and network buttons](usage.md#sandbox-and-network-buttons) change this while you work. Turning the sandbox off takes a confirmation, and commands you had allowed for the session are asked about again.
 - Everything else in your home folder is readable, and a command can change anything inside the project without asking unless you use `--ask-at medium`.
 - File tools refuse paths outside the project and paths through symlinks.
 - Commands are tied to the agent: if it dies, even by `kill -9`, they stop.

@@ -46,27 +46,65 @@ fn role_reply(text: str, width: u64) -> Option<Vec<Line>> {
     .Some(out)
 }
 
-fn receipt_lines(d: Digest, report: str, width: u64) -> Vec<Line> {
+/// Files or commands a receipt lists before it folds.
+const FEW: u64 = 3
+/// Files an open receipt lists; a build folder can hold thousands.
+const PLENTY: u64 = 200
+
+pub fn folds(d: Digest) -> bool { d.changes.len() > FEW || d.commands.len() > FEW }
+
+fn some_of(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+/// What the turn did. A long list folds to its first files, the newest failures and a button.
+fn receipt_lines(d: Digest, report: str, open: bool, width: u64) -> Vec<Line> {
     let out: Vec<Line> = []
     let bg = PANEL
     let good = d.status == "done"
     let bar = Seg { text: "┃ ", pen: Pen { fg: if good { GREEN } else { BLOOD }, bg } }
+    // Under the words of the line above.
+    let deep = Seg { text: "┃        ", pen: bar.pen }
     let dim = Pen { fg: DIM, bg }
     let head: Vec<Seg> = [
         seg(if good { "✓ " } else { "✗ " }, Pen { fg: if good { GREEN } else { BLOOD }, bg, bold: true }),
         seg("${d.status} · ${fmt_ms(d.ms)} · ${d.steps} steps · ${fmt_tokens(d.usage.prompt)}↑ ${fmt_tokens(d.usage.completion)}↓", Pen { bg, bold: true }),
     ]
     out.append_move(wrap(head, width, bar, bar, bg))
-    for c in d.changes {
+    let files = d.changes.len()
+    let shown = std.num.min(files, if open { PLENTY } else { FEW })
+    for i in 0..shown {
+        let c: view FileChange = d.changes[i]
         let segs: Vec<Seg> = [seg("file   ", dim), seg("${c.path} ", Pen { bg }), seg("+${c.added} ", Pen { fg: GREEN, bg }), seg("-${c.removed}", Pen { fg: BLOOD, bg }), seg(if c.deleted { " deleted" } else if c.before is .None { " new" } else { "" }, dim)]
         out.append_move(wrap(segs, width, bar, bar, bg))
     }
+    if files > shown {
+        let added: u64 = 0
+        let removed: u64 = 0
+        for i in shown..files { added += d.changes[i].added; removed += d.changes[i].removed }
+        out.append_move(wrap([seg("… ${some_of(files - shown, "more file")}  ", dim), seg("+$added ", Pen { fg: GREEN, bg }), seg("-$removed", Pen { fg: BLOOD, bg })], width, deep, deep, bg))
+    }
+    let runs = d.commands.len()
+    let brief = !open && runs > FEW
+    let failed: u64 = 0
+    for c in d.commands { if !c.ok { failed += 1 } }
+    if brief { out.append_move(wrap([seg("ran    ", dim), seg(some_of(runs, "command"), Pen { bg }), seg(if failed > 0 { " · $failed failed" } else { "" }, Pen { fg: BLOOD, bg })], width, bar, bar, bg)) }
+    let nth: u64 = 0
     for c in d.commands {
-        let segs: Vec<Seg> = [seg("ran    ", dim), seg(if c.ok { "✓ " } else { "✗ " }, Pen { fg: if c.ok { GREEN } else { BLOOD }, bg }), seg(clean(clip(c.command.replace("\n", " ⏎ "), 200)), Pen { bg })]
-        out.append_move(wrap(segs, width, bar, bar, bg))
+        if !c.ok { nth += 1 }
+        // Folded, only the last two failures are worth a line.
+        if brief && (c.ok || nth + 2 <= failed) { continue }
+        let text = clean(clip(c.command.replace("\n", " ⏎ "), 200))
+        let segs: Vec<Seg> = [seg(if brief { "" } else { "ran    " }, dim), seg(if c.ok { "✓ " } else { "✗ " }, Pen { fg: if c.ok { GREEN } else { BLOOD }, bg }), seg(if open { text } else { fit(text, width.saturating_sub(12)) }, Pen { bg })]
+        let edge = if brief { deep } else { bar }
+        out.append_move(wrap(segs, width, edge, edge, bg))
     }
     for a in d.assumptions { out.append_move(wrap([seg("assume ", dim), seg(clean(a), Pen { fg: AMBER, bg })], width, bar, bar, bg)) }
-    if !report.is_empty() { out.append_move(wrap([seg("report /report opens it", dim)], width, bar, bar, bg)) }
+    if folds(d) {
+        let parts: Vec<str> = []
+        if files > FEW { parts.push(some_of(files, "file")) }
+        if runs > FEW { parts.push(some_of(runs, "command")) }
+        let label = if open { " ▾ show less " } else { " ▸ show ${std.text.join(parts, " and ")} " }
+        out.append_move(wrap([seg(label, Pen { bg: EDGE, bold: true }), seg("  click or Ctrl-O${if report.is_empty() { "" } else { " · /report has the diffs" }}", dim)], width, bar, bar, bg))
+    }
     out
 }
 
@@ -132,7 +170,7 @@ pub fn block_lines(k: Kind, open: bool, width: u64, quiet: bool) -> Vec<Line> {
                 for i in from..lines.len() { out.append_move(wrap_code([seg(lines[i], Pen { fg: DIM })], width, seg("  │ ", Pen { fg: EDGE }))) }
             }
         }
-        .Receipt { digest, report } => out.append_move(receipt_lines(digest, report, width)),
+        .Receipt { digest, report } => out.append_move(receipt_lines(digest, report, open, width)),
     }
     out
 }
@@ -415,7 +453,29 @@ fn header(u: Ui, mut v: tui.View<Msg>, w: u64) {
     }
 }
 
+/// A switch at the end of the status line. `◌` is a click that has not taken effect yet.
+fn button(mut v: tui.View<Msg>, text: str, on: bool, waits: bool, pen: tui.Style, bg: u32, move m: Msg) {
+    let label = " ${if waits { "◌" } else if on { "◉" } else { "○" }} $text "
+    v.rich(row_of(text_width(label), bg)) { mut v => v.span(label, pen) }
+    v.on_click(move m)
+}
+
+/// What is going on, and the sandbox and network buttons where they fit.
 fn status(mut u: Ui, mut v: tui.View<Msg>, w: u64) {
+    let c = u.confine()
+    let boxed = if c.sandboxed { "sandbox" } else { "sandbox OFF" }
+    let need = boxed.len() + "network".len() + 9
+    if w < need + 24 { status_text(mut u, mut v, w); return }
+    v.row(tui.Box { width: .Fixed(w.to_u16()), height: .Fixed(1) }) { mut v =>
+        status_text(mut u, mut v, w - need)
+        button(mut v, boxed, c.sandboxed, c.sandboxed != u.sandboxed, if c.sandboxed { style(GREEN, RAISED) } else { strong(0xFFFFFF, 0xB4061E) }, if c.sandboxed { RAISED } else { 0xB4061E }, .Flip(true))
+        v.spacer(.Fixed(1), .Fixed(1))
+        let net = c.net || !c.sandboxed
+        button(mut v, "network", net, c.sandboxed && c.net != u.net, if net { strong(AMBER, RAISED) } else { style(DIM, RAISED) }, RAISED, .Flip(false))
+    }
+}
+
+fn status_text(mut u: Ui, mut v: tui.View<Msg>, w: u64) {
     v.rich(row_of(w, BG)) { mut v =>
         // First, so that no width and no other message hides it.
         if u.skip { v.span(" SKIPPING PERMISSIONS ", strong(0xFFFFFF, 0xB4061E)) }
@@ -536,6 +596,20 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
             choice(mut v, inner, sel == 0, "y  skip permissions", 0)
             choice(mut v, inner, sel == 1, "n  keep asking", 1)
         },
+        .Unbox => dialog(mut v, w, "Turn the sandbox off?", BLOOD) { mut v =>
+            let lead = Pen { bg: PANEL }
+            let text: Vec<Line> = wrap_plain("Shell commands will run with your account's full access: every file you can reach, keys included, and the network.", inner, "", lead)
+            text.push(Line { fill: PANEL })
+            text.append_move(if u.skip {
+                wrap_plain("You are skipping permissions, so only critical calls will ask first.", inner, "", Pen { fg: 0xFF7A85, bg: PANEL, bold: true })
+            } else {
+                wrap_plain("Every command that is not read-only will ask you first.", inner, "", lead)
+            })
+            for l in text { draw_line(mut v, l, inner) }
+            v.spacer(.Fixed(1), .Fixed(1))
+            choice(mut v, inner, sel == 0, "y  turn it off", 0)
+            choice(mut v, inner, sel == 1, "n  keep it on", 1)
+        },
         .Ask { question, options } => dialog(mut v, w, "The agent asks", STEEL) { mut v =>
             for l in wrap_plain(question, inner, "", Pen { bg: PANEL }) { draw_line(mut v, l, inner) }
             v.spacer(.Fixed(1), .Fixed(1))
@@ -568,7 +642,7 @@ fn dialogs(mut u: Ui, mut v: tui.View<Msg>, cols: u64, rows: u64) {
             v.text(if link.is_empty() { "Enter continues · Esc cancels" } else { fit("Enter continues · Esc cancels · Ctrl-O gets a key at ${url_place(link)}", inner) }, tui.TextOptions { foreground: ink(FAINT) })
         },
         .Help => dialog(mut v, w, "Hemogoblin $VERSION", BLOOD) { mut v =>
-            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last tool's output (or click it)"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("Shift-Tab", "skip permissions, or ask again"), ("PgUp PgDn, wheel", "scroll"), ("drag", "select text; letting go copies it"), ("↑ ↓", "earlier messages")] {
+            for k in [("Enter", "send · Shift-Enter or Ctrl-J adds a line"), ("Esc", "stop the turn, or jump to the newest line"), ("Ctrl-C", "stop, clear the line, then leave"), ("Ctrl-O", "open or close the last receipt or tool output (or click it)"), ("Ctrl-P", "commands"), ("Ctrl-B", "side panel"), ("Shift-Tab", "skip permissions, or ask again"), ("PgUp PgDn, wheel", "scroll"), ("drag", "select text; letting go copies it"), ("↑ ↓", "earlier messages")] {
                 v.rich(row_of(inner, PANEL)) { mut v =>
                     v.span("${k.0}${" ".repeat(18u64.saturating_sub(text_width(k.0)))}", strong(BLOOD, PANEL))
                     v.span(fit(k.1, inner.saturating_sub(18)), style(BONE, PANEL))
@@ -626,7 +700,7 @@ pub fn draw(mut u: Ui, mut v: tui.View<Msg>) {
         return
     }
     // A question that was answered hands the time back to the tool.
-    if u.meters.phase == .You && !(u.modal is .Approve { .. } | .Ask { .. } | .Skip) { u.meters.enter(.Tool, u.now) }
+    if u.meters.phase == .You && !(u.modal is .Approve { .. } | .Ask { .. } | .Skip | .Unbox) { u.meters.enter(.Tool, u.now) }
     u.meters.tick(u.now, if u.prompts.len() > 0 { u.prompts[u.prompts.len() - 1] } else { 0 }, u.lively)
     let side = u.sidebar && cols >= 100
     let main = if side { cols - SIDE } else { cols }
@@ -823,6 +897,83 @@ test "plugin commands can be found and run, and a plugin's code takes a delibera
     u.choose(0)
     u.choose(1)
     assert u.jobs.len() == 2 && u.jobs[1] is .SetPlugin { id, what } && id == "a@b" && what == "trust"
+}
+
+priv fn find_row(a: tui.TestApp<Msg>, rows: u64, what: str) -> u64 {
+    for y in 0..rows { if a.row(y).contains(what) { return y } }
+    rows
+}
+
+test "a long receipt folds to a few lines and a click opens it" {
+    let u = demo_ui()
+    let a = tui.TestApp.new<Msg>(120, 40)
+    let changes: Vec<FileChange> = []
+    let commands: Vec<Ran> = []
+    for i in 0..500u64 { changes.push(file_change("f$i.txt", .None, "x\n")) }
+    for i in 0..30u64 { commands.push(Ran { command: "step $i", ok: i % 10 != 9 }) }
+    u.event(.TurnDone { digest: Digest { goal: "go", status: "done", changes, commands }, report: "/x" })
+    draw_app(mut a, mut u)
+    assert u.blocks[0].lines.len() == 10
+    assert a.contains("f2.txt") && !a.contains("f3.txt") && a.contains("┃        … 497 more files") && a.contains("30 commands · 3 failed")
+    // The newest failures, not the first one and not what went well.
+    assert a.contains("┃        ✗ step 29") && a.contains("✗ step 19") && !a.contains("step 9") && !a.contains("step 28")
+    let y = find_row(a, 40, "show 500 files and 30 commands")
+    assert y < 40
+    u.mouse(terminal.MOUSE_PRESS, 0, 5, y)
+    u.mouse(terminal.MOUSE_RELEASE, 0, 5, y)
+    draw_app(mut a, mut u)
+    // It opens at its start.
+    assert a.contains("f0.txt") && a.contains("f30.txt") && u.scroll > 0
+    u.key('o', terminal.MOD_CTRL)
+    draw_app(mut a, mut u)
+    assert u.scroll == 0 && !a.contains("f3.txt")
+    // A short one has nothing to unfold.
+    assert !folds(Digest { commands: [Ran { command: "ls", ok: true }] })
+}
+
+test "the sandbox and network buttons switch, and only sandbox off asks" {
+    let u = demo_ui()
+    let a = tui.TestApp.new<Msg>(120, 40)
+    draw_app(mut a, mut u)
+    let y = find_row(a, 40, "◉ sandbox   ○ network")
+    assert y < 40
+    u.flip(false)
+    assert u.wished is .Some(w) && w.net && w.sandboxed && u.jobs.len() == 1 && u.jobs[0] is .Reconfine
+    draw_app(mut a, mut u)
+    assert a.contains("◌ network")
+    u.event(.Confined { asked: Confine { sandboxed: true, net: true }, now: Confine { sandboxed: true, net: true } })
+    draw_app(mut a, mut u)
+    assert a.contains("◉ network") && u.wish is .None
+    // Off needs a yes, and Enter lands on no.
+    u.now = 1000
+    u.flip(true)
+    draw_app(mut a, mut u)
+    assert a.contains("Turn the sandbox off?") && u.confine().sandboxed
+    u.now = 2000
+    u.key(terminal.KEY_ENTER, 0)
+    assert u.modal is .None && u.confine().sandboxed
+    // While a turn runs, a question behind the confirmation is kept and no job is queued.
+    u.jobs = []
+    u.running = true
+    u.flip(true)
+    u.event(approval(.High))
+    assert u.modal is .Unbox && u.answers.len() == 0
+    u.now = 3000
+    u.key('y', 0)
+    assert u.modal is .Approve { .. } && !u.confine().sandboxed && u.jobs.len() == 0
+    u.now = 4000
+    u.key('n', 0)
+    // The turn ended without another call, so the worker is told now.
+    u.event(.Idle)
+    assert u.jobs.len() == 1 && u.jobs[0] is .Reconfine
+    draw_app(mut a, mut u)
+    assert a.contains("sandbox OFF")
+    // A sandbox that will not start leaves the button off and not waiting.
+    u.event(.Confined { asked: Confine { sandboxed: false, net: true }, now: Confine { sandboxed: false, net: true } })
+    u.flip(true)
+    assert u.confine().sandboxed
+    u.event(.Confined { asked: Confine { sandboxed: true, net: true }, now: Confine { sandboxed: false, net: true } })
+    assert !u.confine().sandboxed && u.wish is .None
 }
 
 test "clicking a tool opens its output" {

@@ -38,7 +38,8 @@ hemo --doctor                          # check the setup
 - **Any model.** Thirteen hosted providers, local servers, and any OpenAI-compatible address, all in one list with `/models`.
 - **Finishes the job.** When the model stops early, it's asked whether anything is left. Every turn says why it ended.
 - **Fits the context.** The limit comes from the provider, and the conversation is compacted before it's reached.
-- **Honest receipts.** Files, commands and tokens are counted from tool results, not from what the model claims.
+- **Honest receipts.** Files, commands and tokens are counted from tool results, not from what the model claims. Long ones fold to a few lines.
+- **Switches where you need them.** Click the sandbox and network buttons above the prompt, even in the middle of a turn.
 - **Undo and replay.** `/rewind` puts files back to before a turn. `/replay` plays a recorded run.
 - **Your plugins.** Skills, commands, agents, hooks and MCP servers made for Claude Code, plus what carries over from Codex and Pi.
 - **A team.** `/team <task>` runs an architect, implementer, security auditor, test strategist and reviewer.

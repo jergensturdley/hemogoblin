@@ -155,12 +155,17 @@ pub layer Hub.Plain: Hub needs { std.sys.Stdio } {
         .Deny
     }
     fn cancelled() -> bool { false }
+    fn wish() -> Option<Confine> { .None }
 }
 
 pub fn plain_receipt(d: Digest) -> str {
     let s = "${d.status} · ${fmt_ms(d.ms)} · ${d.steps} steps · ${fmt_tokens(d.usage.prompt)} in ${fmt_tokens(d.usage.completion)} out"
-    for c in d.changes { s.push("\nfile    ${c.path} +${c.added} -${c.removed}${if c.deleted { " (deleted)" } else { "" }}") }
-    for c in d.commands { s.push("\nran     ${if c.ok { "✓" } else { "✗" }} ${clip(c.command.replace("\n", " ⏎ "), 100)}") }
+    // The end of a script's output is no place for thousands of lines.
+    let most: u64 = 20
+    for i in 0..std.num.min(d.changes.len(), most) { let c: view FileChange = d.changes[i]; s.push("\nfile    ${c.path} +${c.added} -${c.removed}${if c.deleted { " (deleted)" } else { "" }}") }
+    if d.changes.len() > most { s.push("\n        … ${d.changes.len() - most} more files") }
+    for i in 0..std.num.min(d.commands.len(), most) { let c: view Ran = d.commands[i]; s.push("\nran     ${if c.ok { "✓" } else { "✗" }} ${clip(c.command.replace("\n", " ⏎ "), 100)}") }
+    if d.commands.len() > most { s.push("\n        … ${d.commands.len() - most} more commands") }
     for a in d.assumptions { s.push("\nassume  $a") }
     s
 }

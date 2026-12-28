@@ -10,7 +10,7 @@ fn is_set(a: Shared<std.sync.Atomic<bool>>) -> bool { a.with { f => f.load(.Acqu
 fn set_flag(a: Shared<std.sync.Atomic<bool>>, on: bool) { a.with { f => f.store(on, .Release) } }
 
 /// Sends events to the interface and waits there for answers.
-layer Hub.Screen(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, answers: std.sync.Channel<Answer>, stop: Shared<std.sync.Atomic<bool>>): Hub needs { terminal.TermWakeSys } {
+layer Hub.Screen(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, answers: std.sync.Channel<Answer>, wishes: std.sync.Channel<Confine>, stop: Shared<std.sync.Atomic<bool>>): Hub needs { terminal.TermWakeSys } {
     fn emit(move e: Event) {
         post(inbox, waker, move e)
     }
@@ -23,6 +23,11 @@ layer Hub.Screen(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, answers: s
         match try answers.recv() { .Ok(.Ruling(v)) => v, _ => .Deny }
     }
     fn cancelled() -> bool { is_set(stop) }
+    fn wish() -> Option<Confine> {
+        let last: Option<Confine> = .None
+        while wishes.try_recv().ok() is .Some(w) { last = .Some(w) }
+        last
+    }
 }
 
 fn branch_of(s: Session) -> str needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -94,7 +99,7 @@ fn replay(path: str, speed: u64) needs { Hub, std.sys.Fs, std.sys.Clock } {
         last = s.ms
         if (try pause(gap)) is .Err(_) { break }
         // Old questions must not open dialogs.
-        if s.ev is .Ask { .. } | .Approve { .. } | .Idle | .Status { .. } { continue }
+        if s.ev is .Ask { .. } | .Approve { .. } | .Idle | .Status { .. } | .Confined { .. } { continue }
         Hub.emit(s.ev.clone())
     }
     Hub.emit(.Replay(false))
@@ -192,10 +197,16 @@ fn use_model(mut s: Session, provider: str, name: str, save: bool) needs { Hub, 
     note(if ok { .Good } else { .Bad }, if ok { "using $name · ${s.ep.name}$size, now the default" } else { "could not save the default" })
 }
 
+/// Applies the buttons between turns; the model hears of it with the next task.
+fn Session.settle_wish(mut s: Session) needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = s.heed()
+    if !text.is_empty() { s.notice = if s.notice.is_empty() { text } else { "${s.notice} $text" } }
+}
+
 /// Does one job; false ends the worker.
 fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -> bool needs { Mcp, Hub, Llm, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match j {
-        .Turn { task, team } => { s.turn(task, team); tell_status(s) }
+        .Turn { task, team } => { s.settle_wish(); s.turn(task, team); s.settle_wish(); tell_status(s) }
         .Refresh => { let _ = watch.send(s.watched()) }
         .Model { provider, name, save } => use_model(mut s, provider, name, save),
         .Providers(forget) => Hub.emit(.Providers { rows: s.provider_rows(), forget }),
@@ -245,12 +256,7 @@ fn do_job(mut s: Session, move j: Job, watch: std.sync.Channel<Vec<Endpoint>>) -
             Hub.emit(.Runs { paths, titles })
         }
         .Replay { path, speed } => replay(path, speed),
-        .Net(on) => {
-            s.site.net = on
-            s.notice = "Sandboxed commands ${if on { "can" } else { "cannot" }} use the network now."
-            tell_status(s)
-            note(if on { .Warn } else { .Good }, if on { "network on: sandboxed commands can reach the internet" } else { "network off" })
-        }
+        .Reconfine => s.settle_wish(),
         .Skills => {
             s.restock()
             tell_extras(s)
@@ -312,8 +318,11 @@ fn worker(move s: Session, jobs: std.sync.Channel<Job>, watch: std.sync.Channel<
 }
 
 /// Hands over what the last event asked for.
-fn deliver(mut u: Ui, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, stop: Shared<std.sync.Atomic<bool>>) -> tui.Action {
+fn deliver(mut u: Ui, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>, wishes: std.sync.Channel<Confine>, stop: Shared<std.sync.Atomic<bool>>) -> tui.Action {
     if u.stop || u.quit { set_flag(stop, true) }
+    // Before the jobs, one of which may be there to read it.
+    if u.wished is .Some(w) { let _ = wishes.try_send(w) }
+    u.wished = .None
     for a in std.mem.replace(mut u.answers, []) { let _ = answers.try_send(a.clone()) }
     for j in std.mem.replace(mut u.jobs, []) {
         if !(j is .Quit) && !u.quit { set_flag(stop, false) }
@@ -328,6 +337,7 @@ fn on_message(mut u: Ui, move m: Msg) {
         .Ev(e) => u.event(e.clone()),
         .Choose(at) => u.choose(at),
         .Command(at) => u.choose_command(at, false),
+        .Flip(sandbox) => u.flip(sandbox),
     }
 }
 
@@ -357,6 +367,8 @@ pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     defer std.sync.Channel.release(watch)
     let answers = std.sync.Channel.new<Answer>(0)
     defer std.sync.Channel.release(answers)
+    let wishes = std.sync.Channel.new<Confine>(0)
+    defer std.sync.Channel.release(wishes)
     let asks = std.sync.Channel.new<McpAsk>(0)
     defer std.sync.Channel.release(asks)
     let replies = std.sync.Channel.new<McpReply>(0)
@@ -378,20 +390,20 @@ pub fn run_ui(o: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process
     let status = 1i32
     scope {
         let agent = fork {
-            provide { Hub.Screen(inbox, waker, answers, stop), Llm.Curl, Mcp.Line(asks, replies) } { worker(session.clone(), jobs, watch) }
+            provide { Hub.Screen(inbox, waker, answers, wishes, stop), Llm.Curl, Mcp.Line(asks, replies) } { worker(session.clone(), jobs, watch) }
         }
         let lines = fork {
-            provide { Hub.Screen(inbox, waker, answers, stop) } { switchboard(asks, replies) }
+            provide { Hub.Screen(inbox, waker, answers, wishes, stop) } { switchboard(asks, replies) }
         }
         let every = o.poll * 1000
         let scout = fork {
-            provide { Hub.Screen(inbox, waker, answers, closing), Llm.Curl } { poller(watch, every) }
+            provide { Hub.Screen(inbox, waker, answers, wishes, closing), Llm.Curl } { poller(watch, every) }
         }
         status = tui.run(
             mut rt, mut u, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
-            { mut s, move m => { on_message(mut s, move m); deliver(mut s, jobs, answers, stop) } },
-            { mut s, ev, bytes => { on_input(mut s, ev, bytes); copy_out(mut s); deliver(mut s, jobs, answers, stop) } },
+            { mut s, move m => { on_message(mut s, move m); deliver(mut s, jobs, answers, wishes, stop) } },
+            { mut s, ev, bytes => { on_input(mut s, ev, bytes); copy_out(mut s); deliver(mut s, jobs, answers, wishes, stop) } },
         )
         // However the loop ended, the worker must hear about it or the scope never closes.
         set_flag(stop, true)

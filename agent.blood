@@ -252,6 +252,30 @@ fn Session.run_tool(mut s: Session, call: ToolCall, read_only: bool, mut d: Dige
     r
 }
 
+/// Applies what the user last set with the sandbox and network buttons. Returns what to tell the
+/// model, empty when nothing changed.
+pub fn Session.heed(mut s: Session) -> str needs { Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(asked) = Hub.wish() else { return "" }
+    let now = asked
+    if now.sandboxed && !s.site.sandboxed && !sandbox_works(sandbox_profile(s.site.workdir, s.site.user_home, s.site.home, now.net)) {
+        now.sandboxed = false
+        s.tell(.Note { level: .Bad, text: "the sandbox does not start here, so it stays off" })
+    }
+    let text = ""
+    if now.sandboxed != s.site.sandboxed || now.net != s.site.net {
+        s.site.sandboxed = now.sandboxed
+        s.site.net = now.net
+        // Commands allowed for the session were allowed under the old rules.
+        s.allowed.retain { k => !k.starts_with("run_bash ") }
+        let how = if !now.sandboxed { "without the sandbox, network included" } else if now.net { "in the sandbox, with network access" } else { "in the sandbox, without network access" }
+        s.tell(.Note { level: if now.sandboxed && !now.net { .Good } else { .Warn }, text: "commands now run $how" })
+        text = "The user changed a setting: shell commands now run $how."
+    }
+    tell_status(s)
+    Hub.emit(.Confined { asked, now })
+    text
+}
+
 /// Runs a call once the user, or a rule of theirs, lets it.
 fn Session.allowed_tool(mut s: Session, call: ToolCall, args: std.json.Value, must_ask: bool, mut d: Digest) -> ToolResult needs { Mcp, Llm, Hub, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !s.permitted(call, args, must_ask) { return failed("the user denied this call. Do not try it another way.") }
@@ -526,6 +550,7 @@ pub fn Session.converse(mut s: Session, mut messages: Vec<Message>, mut d: Diges
         // One result may take a quarter of the budget, and all of them together half.
         let room = std.num.max(std.num.min(s.budget() * 3 / 4, s.budget() * 3 / 2 / r.calls.len()), 1500)
         for call in r.calls {
+            let changed = if Hub.cancelled() { "" } else { s.heed() }
             // Every call needs an answer or the next request is malformed.
             let out = if Hub.cancelled() { failed("the user stopped the turn") } else if is_cut(r) && parse_args(call.args) is .None {
                 s.tell(.Note { level: .Warn, text: "a ${call.name} call was cut off at the output limit · asking for smaller pieces" })
@@ -533,6 +558,7 @@ pub fn Session.converse(mut s: Session, mut messages: Vec<Message>, mut d: Diges
             } else { s.one_call(call, read_only, mut d) }
             let said = "[untrusted:${call.name}]\n${squeeze(out.output, room)}\n[/untrusted]"
             if !out.aside.is_empty() { said.push("\n\nFrom the user's plugins:\n${clip(out.aside, 8000)}") }
+            if !changed.is_empty() { said.push("\n\n[$changed]") }
             messages.push(Message { role: "tool", content: said, call_id: call.id.clone() })
         }
         s.flush_log()
@@ -708,6 +734,16 @@ layer Hub.Silent: Hub {
     fn ask(_question: str, _options: Vec<str>, _free: bool) -> Option<str> { .None }
     fn approve(_name: str, _detail: str, _risk: Risk) -> Verdict { .Deny }
     fn cancelled() -> bool { false }
+    fn wish() -> Option<Confine> { .None }
+}
+
+/// The user clicked: every call finds the network switched on and the sandbox off.
+priv layer Hub.Clicked: Hub {
+    fn emit(move _e: Event) {}
+    fn ask(_question: str, _options: Vec<str>, _free: bool) -> Option<str> { .None }
+    fn approve(_name: str, _detail: str, _risk: Risk) -> Verdict { .Deny }
+    fn cancelled() -> bool { false }
+    fn wish() -> Option<Confine> { .Some(Confine { sandboxed: false, net: true }) }
 }
 
 priv fn test_session() -> Session {
@@ -737,6 +773,21 @@ test "a server that refuses the usage option is asked again without it" {
         let s = test_session()
         s.turn("PLAIN", false)
         assert s.turns[0].status == "done" && s.plain_stream
+    }
+}
+
+test "a click on the buttons counts from the next call and the model hears of it once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, Llm.Script, Hub.Clicked, Mcp.Off } {
+        std.sys.Fs.make_dir_all("/w")?
+        let s = test_session()
+        s.allowed = ["run_bash make", "mcp__a__b"]
+        s.turn("EDIT it", false)
+        assert !s.site.sandboxed && s.site.net
+        // What was allowed inside the sandbox is asked about again outside it.
+        assert s.allowed.len() == 1 && s.allowed[0] == "mcp__a__b"
+        assert s.messages[3].content.contains("without the sandbox") && !s.messages[4].content.contains("without the sandbox")
+        let args = std.json.Value.parse("{\"command\":\"make\"}")?
+        assert effective_risk(s, "run_bash", args) == .High
     }
 }
 

@@ -36,7 +36,8 @@ Type `/` to see and filter them.
 | `/last [n]` | a tool's full output |
 | `/default-model [model]` | save the model for future runs |
 | `/dir <path>` | change the project folder |
-| `/permissions`, `/net on\|off`, `/sandbox` | skip questions or ask again; network for commands; how commands are confined |
+| `/permissions` | skip questions, or ask again |
+| `/sandbox [on\|off]`, `/net [on\|off]` | the same as the [buttons](#sandbox-and-network-buttons); alone, they say how things stand |
 | `/skills`, `/plugins` | what is installed, and [what plugins may run](plugins.md) |
 | `/effects`, `/sidebar`, `/quiet` | how much moves; the side panel; the model's reasoning |
 | `/new`, `/clear` | forget the conversation but keep the files; clear the screen |
@@ -50,13 +51,28 @@ Type `/` to see and filter them.
 | `Shift-Enter`, `Ctrl-J` | new line |
 | `Esc` | stop the turn, or jump to the newest line |
 | `Ctrl-C` | stop, then clear the line, then leave |
-| `Ctrl-O` or a click | open or close a tool's output |
+| `Ctrl-O` or a click | open or close a tool's output, or a long receipt |
 | `Ctrl-P`, `Ctrl-B` | commands; side panel |
 | `Shift-Tab` | skip permission questions, or ask again |
 | `PgUp`, `PgDn`, wheel | scroll |
 | `↑`, `↓` | earlier messages |
 
 Drag over the conversation or the prompt to select text; letting go copies it. Decoration stays out of the copy and wrapped lines come out whole. For the side panel and dialogs, use your terminal's own selection: hold Option in iTerm2, Fn in Terminal, or Shift in most others.
+
+## Sandbox and network buttons
+
+Two switches sit at the right end of the line above the prompt. Click one to flip it. It counts from the next command on, also in the middle of a turn, and the agent is told.
+
+| Button | On | Off |
+|---|---|---|
+| `sandbox` | commands are [confined](safety.md#the-sandbox); the default | commands run with your account's full access and ask first unless they only read; turning it off takes a confirmation |
+| `network` | commands may use the network | they may not; the default |
+
+`◌` means the click has not taken effect yet. With the sandbox off, commands use the network whatever the second button says. Neither choice is saved: the next start goes by its flags again. In a window under about 50 columns the buttons are hidden and the commands still work.
+
+## Receipts
+
+Each turn ends with what it did, counted from tool results. More than three files or commands fold into a few lines: the first files, the number of commands, and the last failures. Click the receipt or press `Ctrl-O` for the whole list. `/report` opens it with the diffs.
 
 ## Flags
 

@@ -82,11 +82,13 @@ pub fn Ui.mouse(mut u: Ui, kind: u8, button: u8, x: u64, y: u64) {
     }
 }
 
-/// Opens or closes the tool whose first row is transcript line `line`.
+/// Opens or closes the tool whose first row is transcript line `line`, or the receipt that has it.
 fn Ui.press_tool(mut u: Ui, line: u64) {
     let at: u64 = 0
     for i in 0..u.blocks.len() {
         if u.blocks[i].kind is .Tool { .. } { if line == at + 1 { u.toggle(i); return } }
+        // A receipt is a button all over, once it has something to show.
+        if u.blocks[i].kind is .Receipt { digest, .. } { if folds(digest) && line > at && line < at + u.blocks[i].lines.len() { u.unfold(i); return } }
         at += u.blocks[i].lines.len()
     }
 }

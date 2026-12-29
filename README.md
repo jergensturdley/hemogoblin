@@ -19,7 +19,7 @@ It reads and edits your code, runs commands, keeps going until the task is done,
 
 ## Quick start
 
-Needs macOS 15+ on Apple Silicon, the Xcode Command Line Tools, and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.24.
+Needs macOS 15+ on Apple Silicon, the Xcode Command Line Tools, and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.26.
 
 ```sh
 blood build -o hemo

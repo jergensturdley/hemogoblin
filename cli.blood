@@ -182,8 +182,9 @@ pub fn doctor(s: Session) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.C
     line.push("using     ${if s.ep.name.is_empty() { "no provider yet: run hemo and use /login" } else { "${s.ep.name} · ${if s.model.is_empty() { "no model chosen" } else { s.model.clone() }}" }}\n")
     if s.ep.name.is_empty() { ok = false }
     if !s.ep.name.is_empty() && !s.model.is_empty() {
-        let n = ask_window(s.ep, s.model) ?? 0
-        line.push("context   ${if n > 0 { "${fmt_tokens(n)} tokens, as ${s.ep.name} says" } else { "not advertised: ${fmt_tokens(GUESS)} assumed until the provider names a limit" }}${if s.context_limit > 0 { " · capped at ${fmt_tokens(s.context_limit)}" } else { "" }}\n")
+        let said = ask_window(s.ep, s.model) ?? Listing {}
+        let n = said.size
+        line.push("context   ${if n > 0 { "${fmt_tokens(n)} tokens, as ${s.ep.name} says" } else { "${if said.gone { "model not listed there" } else { "not advertised" }}: ${fmt_tokens(GUESS)} assumed until the provider names a limit" }}${if s.context_limit > 0 { " · capped at ${fmt_tokens(s.context_limit)}" } else { "" }}\n")
     }
     for e in s.watched() {
         let label = "${e.name}${" ".repeat(12u64.saturating_sub(e.name.len()))}"

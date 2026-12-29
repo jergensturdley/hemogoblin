@@ -22,52 +22,82 @@ fn entry_window(m: std.json.Value) -> u64 {
 /// The smaller of two limits, where 0 is no limit.
 fn tighter(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
 
-/// What a model list says about `model`; 0 when it says nothing.
-pub fn listed_window(body: str, model: str) -> u64 {
-    let .Ok(v) = (try std.json.Value.parse(body)) else { return 0 }
-    if v.is_array() { return find_window(v, model) }
-    for key in ["data", "models"] { if v.get_view(key) is .Some(list) { return find_window(list, model) } }
-    0
+/// What a provider says about one model.
+pub struct Listing {
+    /// 0 when it does not say.
+    pub size: u64 = 0,
+    /// It lists models, and this is not one of them.
+    pub gone: bool = false,
 }
 
-fn find_window(list: std.json.Value, model: str) -> u64 {
+/// What a model list says about the size of `model`; 0 when it says nothing.
+pub fn listed_window(body: str, model: str) -> u64 { listing(body, model).size }
+
+fn listing(body: str, model: str) -> Listing {
+    let .Ok(v) = (try std.json.Value.parse(body)) else { return Listing {} }
+    if v.is_array() { return find_listing(v, model) }
+    for key in ["data", "models"] { if v.get_view(key) is .Some(list) { return find_listing(list, model) } }
+    Listing {}
+}
+
+/// The entry with this name, else the only one with its file name: a local server can list the same
+/// file by its full path one day and by its bare name the next.
+fn find_listing(list: std.json.Value, model: str) -> Listing {
+    let file = file_stem(model)
+    let named: u64 = 0
+    let alike: u64 = 0
+    let size: u64 = 0
     for i in 0..list.len() {
         let .Some(m) = list.at_view(i) else { continue }
+        let same = false
         for key in ["id", "model", "name"] {
             let id = json_text(m, key)
-            if id == model || id == "models/$model" { return entry_window(m) }
+            if id.is_empty() { continue }
+            if id == model || id == "models/$model" { return Listing { size: entry_window(m) } }
+            named += 1
+            if !file.is_empty() && file_stem(id) == file { same = true }
         }
+        if same { alike += 1; size = entry_window(m) }
     }
-    0
+    // Two files with one name can differ in size, so neither is taken.
+    Listing { size: if alike == 1 { size } else { 0 }, gone: named > 0 && alike == 0 }
 }
 
-/// Asks the provider how much `model` holds: 0 when it does not say, `None` when it did not answer.
-pub fn ask_window(ep: Endpoint, model: str) -> Option<u64> needs { Llm } {
+fn file_stem(name: str) -> str {
+    let leaf = std.text.lower(leaf_name(name))
+    if leaf.ends_with(".gguf") { leaf[0..(leaf.len() - 5)].clone() } else { leaf }
+}
+
+/// Asks the provider how much `model` holds; `None` when it did not answer.
+pub fn ask_window(ep: Endpoint, model: str) -> Option<Listing> needs { Llm } {
     let .Ok(body) = (try Llm.get(ep, "/models")) else { return .None }
-    let said = listed_window(body, model)
-    if said > 0 { return .Some(said) }
+    let said = listing(body, model)
+    if said.size > 0 { return .Some(said) }
     if ep.url == "$GOOGLE/openai" {
         // Its OpenAI-style list leaves the limit out; its own page for the model has it.
         let own = Endpoint { name: ep.name.clone(), url: GOOGLE.clone(), key: ep.key.clone() }
         let .Ok(page) = (try Llm.get(own, "/models/$model")) else { return .None }
-        return .Some(match try std.json.Value.parse(page) { .Ok(v) => entry_window(v), .Err(_) => 0 })
+        return .Some(Listing { size: match try std.json.Value.parse(page) { .Ok(v) => entry_window(v), .Err(_) => 0 } })
     }
-    if !on_lan(ep.url) { return .Some(0) }
+    if !on_lan(ep.url) { return .Some(said) }
     let root = Endpoint { name: ep.name.clone(), url: if ep.url.ends_with("/v1") { ep.url[0..(ep.url.len() - 3)].clone() } else { ep.url.clone() }, key: ep.key.clone() }
     // Ollama, then LM Studio.
     for path in ["/api/ps", "/api/v0/models"] {
         if (try Llm.get(root, path)) is .Ok(text) {
             let n = listed_window(text, model)
-            if n > 0 { return .Some(n) }
+            if n > 0 { return .Some(Listing { size: n }) }
         }
     }
     // llama.cpp serves one model and one size.
     if (try Llm.get(root, "/props")) is .Ok(text) {
         if (try std.json.Value.parse(text)) is .Ok(v) {
-            if v.get_view("default_generation_settings") is .Some(g) { return .Some(json_u64(g, "n_ctx")) }
+            if v.get_view("default_generation_settings") is .Some(g) {
+                let n = json_u64(g, "n_ctx")
+                if n > 0 { return .Some(Listing { size: n }) }
+            }
         }
     }
-    .Some(0)
+    .Some(said)
 }
 
 /// Finds the current model's window. A hosted model is asked about once; a local one can be loaded
@@ -82,11 +112,17 @@ pub fn Session.learn_window(mut s: Session) needs { Llm, Hub } {
         s.window_asked = false
     }
     if s.window_asked && !on_lan(s.ep.url) { return }
-    let .Some(n) = ask_window(s.ep, s.model) else { return }
+    let .Some(said) = ask_window(s.ep, s.model) else { return }
+    let n = said.size
     s.window_asked = true
     let news = n != s.window
-    // A local server that has unloaded the model says nothing; what it said before is the better guess.
-    if n > 0 { s.window = n }
+    // A local server that has unloaded the model still lists it, without a size; what it said before
+    // is the better guess. One that lists other models instead now serves something else.
+    if n > 0 { s.window = n } else if said.gone && s.window > 0 {
+        let old = s.window
+        s.window = 0
+        note(.Warn, "${s.ep.name} no longer lists ${leaf_name(s.model)} · its ${fmt_tokens(old)} context is dropped and ${fmt_tokens(s.shown_context())} assumed · /model picks one it has")
+    }
     if news && n > 0 && n < TIGHT {
         note(.Warn, "${s.model} is limited to ${fmt_tokens(n)} tokens here, which is tight for an agent${if on_lan(s.ep.url) { " · load it with a larger context (Ollama: OLLAMA_CONTEXT_LENGTH)" } else { "" }}")
     }
@@ -218,11 +254,39 @@ test "local servers are asked what is loaded, gemini on its own page, others not
     let props = "{\"default_generation_settings\":{\"n_ctx\":2048}}"
     let local = Endpoint { name: "l", url: "http://127.0.0.1:1/v1", key: "" }
     provide { Llm.Lists(bare, ps, props), Mcp.Off } {
-        assert ask_window(local, "m") is .Some(8192)
-        assert ask_window(local, "unloaded") is .Some(2048)
-        assert ask_window(Endpoint { name: "o", url: "https://api.openai.com/v1", key: "k" }, "m") is .Some(0)
-        assert ask_window(Endpoint { name: "g", url: "$GOOGLE/openai", key: "k" }, "m") is .Some(1048576)
+        assert ask_window(local, "m") is .Some(Listing { size: 8192, gone: false })
+        assert ask_window(local, "unloaded") is .Some(Listing { size: 2048, gone: false })
+        assert ask_window(Endpoint { name: "o", url: "https://api.openai.com/v1", key: "k" }, "m") is .Some(Listing { size: 0, gone: false })
+        assert ask_window(Endpoint { name: "g", url: "$GOOGLE/openai", key: "k" }, "m") is .Some(Listing { size: 1048576, gone: false })
     }
+}
+
+test "a renamed model is known by its file name" {
+    let list = "{\"data\":[{\"id\":\"Qwen-XL\",\"context_length\":131072},{\"id\":\"a/Twin\",\"context_length\":1},{\"id\":\"b/twin.gguf\",\"context_length\":2}]}"
+    for name in ["Qwen-XL", "/home/me/models/Qwen-XL.gguf", "qwen-xl.GGUF", "lab/Qwen-XL"] { assert listed_window(list, name) == 131_072 }
+    // Another model, no name at all, and a name two models share: no guess.
+    for name in ["Qwen", "Qwen-XL-2", "/", "Twin"] { assert listed_window(list, name) == 0 }
+    // The exact name wins over a file name.
+    assert listed_window(list, "b/twin.gguf") == 2
+}
+
+test "an old size goes when the server no longer lists the model, and stays when it only says nothing" {
+    let s = Session { ep: Endpoint { name: "l", url: "http://127.0.0.1:1/v1", key: "" }, model: "/m/Old.gguf", site: Site { workdir: "/w", user_home: "/u", home: "/h" } }
+    let sized = "{\"data\":[{\"id\":\"/m/Old.gguf\",\"context_length\":262144}]}"
+    let cases = [
+        ("{\"data\":[{\"id\":\"/m/Old.gguf\"}]}", 262144u64),
+        ("{\"data\":[]}", 262144u64),
+        ("<html>", 262144u64),
+        ("{\"data\":[{\"id\":\"Old\",\"context_length\":131072}]}", 131072u64),
+        ("{\"data\":[{\"id\":\"New\",\"context_length\":131072}]}", 0u64),
+    ]
+    for c in cases {
+        provide { Llm.Lists(sized, "", ""), Hub.Silent, Mcp.Off } { s.learn_window() }
+        assert s.window == 262_144
+        provide { Llm.Lists(c.0, "", ""), Hub.Silent, Mcp.Off } { s.learn_window() }
+        assert s.window == c.1
+    }
+    assert s.shown_context() == GUESS
 }
 
 test "the budget leaves room for the reply and never passes the user's cap" {

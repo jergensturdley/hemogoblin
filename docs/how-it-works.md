@@ -64,6 +64,8 @@ Before that, `risk.blood` rates the command from its text, looking at every part
 
 The limit comes from the provider: its model list, or for Ollama, LM Studio and llama.cpp the size the model is loaded with. Where nothing is advertised, as with OpenAI, a budget of 120k prompt tokens is assumed. A refusal for length sets the real limit, and the turn continues.
 
+A local server is asked again every turn, since it can load a model with another size. If it has renamed the model, the entry with the same file name counts, so `/models/Qwen.gguf` and `Qwen` are the same. If it lists only other models, the old size is dropped with a warning.
+
 - **Budget:** the window minus a quarter of it, at most 16k, which is kept for the reply. `--context` sets a lower cap.
 - **Counting:** the provider's own count for what it has seen, plus an estimate on the high side (3 bytes a token) for what is new.
 - **Large results:** a tool result keeps its start and end when it's too long: about a quarter of the budget for one, and half for all of them together.
